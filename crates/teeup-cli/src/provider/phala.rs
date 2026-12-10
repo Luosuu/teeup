@@ -15,8 +15,8 @@ use crate::{
 
 const PHALA_KEY_ENV_NAMES: [&str; 3] = [
     "PHALA_CLOUD_API_KEY",
-    "PHALA_API_KEY",
     "PHALA_API_TOKEN",
+    "PHALA_API_KEY",
 ];
 
 /// Phala Cloud (`dstack` Intel TDX + NVIDIA H100/H200 CC) provider.
@@ -235,7 +235,7 @@ mod tests {
         fs::write(&p, "# comment\nPHALA_API_TOKEN=\"tok123\"\nPHALA_API_KEY='key456'\n").unwrap();
 
         let got = read_key_from_dotenv(&p, &PHALA_KEY_ENV_NAMES);
-        assert_eq!(got.as_deref(), Some("key456"));
+        assert_eq!(got.as_deref(), Some("tok123"));
 
         let _ = fs::remove_dir_all(&dir);
     }
