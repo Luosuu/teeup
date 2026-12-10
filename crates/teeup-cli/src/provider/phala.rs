@@ -38,10 +38,17 @@ impl CloudProvider for PhalaProvider {
         let cvm_name = format!("teeup-{}", spec.name);
         let (instance_id, remote_gateway_url) = if spec.dry_run {
             println!("[dry-run] Wrote dstack compose file: {}", compose_path.display());
-            println!(
-                "[dry-run] Would run: phala deploy -c {} -n {cvm_name} --wait --json",
+            let mut preview = format!(
+                "phala deploy -c {} -n {cvm_name} --no-public-logs --wait --json",
                 compose_path.display()
             );
+            if let Some(t) = &spec.gpu_type {
+                preview.push_str(&format!(" -t {t}"));
+            }
+            if let Some(r) = &spec.region_or_zone {
+                preview.push_str(&format!(" -r {r}"));
+            }
+            println!("[dry-run] Would run: {preview}");
             (
                 cvm_name.clone(),
                 format!("https://{cvm_name}-9000.dstack-prod.phala.network"),
@@ -55,10 +62,16 @@ impl CloudProvider for PhalaProvider {
 
             let mut cmd = Command::new("phala");
             apply_phala_auth_env(&mut cmd, &api_key);
-            let output = cmd
-                .args(["deploy", "-c"])
+            cmd.args(["deploy", "-c"])
                 .arg(&compose_path)
-                .args(["-n", &cvm_name, "--wait", "--json"])
+                .args(["-n", &cvm_name, "--no-public-logs", "--wait", "--json"]);
+            if let Some(t) = &spec.gpu_type {
+                cmd.args(["-t", t]);
+            }
+            if let Some(r) = &spec.region_or_zone {
+                cmd.args(["-r", r]);
+            }
+            let output = cmd
                 .output()
                 .await
                 .context(
