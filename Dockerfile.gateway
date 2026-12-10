@@ -1,0 +1,13 @@
+# Minimal reproducible multi-stage image for teeup-gateway
+FROM rust:1.93-slim AS builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --bin teeup-gateway
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /src/target/release/teeup-gateway /usr/local/bin/teeup-gateway
+EXPOSE 9000
+ENTRYPOINT ["/usr/local/bin/teeup-gateway"]

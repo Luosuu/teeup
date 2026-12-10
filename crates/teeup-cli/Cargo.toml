@@ -1,0 +1,30 @@
+[package]
+name = "teeup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Open, cloud-neutral zero-trust launcher & proxy for ephemeral confidential LLM inference"
+keywords = ["tee", "confidential-computing", "llm", "privacy", "tdx"]
+categories = ["command-line-utilities", "cryptography"]
+default-run = "teeup"
+
+[[bin]]
+name = "teeup"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+teeup-gateway = { path = "../enclave-gateway" }
+teeup-protocol.workspace = true
+teeup-proxy = { path = "../local-proxy" }
+teeup-verifier.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

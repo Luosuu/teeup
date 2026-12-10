@@ -1,0 +1,21 @@
+[package]
+name = "teeup-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+dcap-qvl.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+p384.workspace = true
+teeup-protocol.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

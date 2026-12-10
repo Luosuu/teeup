@@ -1,0 +1,73 @@
+# Reference deployment for dstack / Phala Cloud (Intel TDX + NVIDIA H100/H200/B200 CC)
+# Security invariants:
+#   1. vLLM is NOT exposed to the host network; only teeup-gateway listens externally.
+#   2. Both vLLM and teeup-gateway share the same read-only model mount (`/models:ro`) so
+#      teeup-gateway measures the exact mounted weights into hardware attestation before serving.
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    restart: unless-stopped
+    ipc: host
+    command:
+      - --model
+      - /models
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      # Privacy hardening: disable cross-user prefix caching & request logging
+      - --no-enable-prefix-caching
+      - --disable-log-requests
+    volumes:
+      - ./models:/models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks:
+      - enclave-internal
+
+  teeup-gateway:
+    build:
+      context: ..
+      dockerfile: Dockerfile.gateway.nvidia
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    volumes:
+      # Mount dstack guest agent socket for hardware Intel TDX Quote generation
+      - /var/run/dstack.sock:/var/run/dstack.sock:ro
+      # Shared read-only model directory measured into hardware report_data at startup
+      - ./models:/models:ro
+    environment:
+      TEEUP_GATEWAY_LISTEN: "0.0.0.0:9000"
+      TEEUP_UPSTREAM_URL: "http://vllm:8000"
+      TEEUP_TEE_MODE: "dstack-tdx"
+      TEEUP_DSTACK_SOCKET: "/var/run/dstack.sock"
+      # GPU CC attestation via NVIDIA C++ SDK (`nvattest` + NRAS `/v4/attest/gpu`)
+      # For legacy Python `nv-attestation-sdk`, set TEEUP_GPU_MODE=command and
+      # TEEUP_GPU_EVIDENCE_CMD=/usr/local/bin/collect_nvidia_evidence.py
+      TEEUP_GPU_MODE: "nvattest"
+      TEEUP_NVATTEST_BIN: "nvattest"
+      TEEUP_NRAS_URL: "https://nras.attestation.nvidia.com/v4/attest/gpu"
+      TEEUP_MODEL_ID: "Qwen/Qwen3-32B"
+      TEEUP_MODEL_DIR: "/models"
+      TEEUP_EXPECTED_MODEL_DIGEST: "sha256:replace-with-output-of-teeup-digest"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [utility]
+    depends_on:
+      - vllm
+    networks:
+      - enclave-internal
+
+networks:
+  enclave-internal:
+    internal: false
