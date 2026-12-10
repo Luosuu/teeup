@@ -1,7 +1,7 @@
 # Production multi-stage image for teeup-gateway with NVIDIA Confidential Computing (`nvattest`)
-# Builds both:
-#   1. `teeup-gateway` (Rust release binary)
-#   2. `nvattest` + `libnvat` (NVIDIA official C++ Attestation SDK from github.com/NVIDIA/attestation-sdk)
+# Combines:
+#   1. `teeup-gateway` (Rust release binary built from source)
+#   2. `nvattest` + `libnvat` (official signed packages from NVIDIA's Ubuntu 24.04 repository)
 
 # ---- Stage 1: Build teeup-gateway ----
 FROM rust:1.93-slim AS rust-builder
@@ -12,70 +12,30 @@ COPY crates ./crates
 
 RUN cargo build --release --locked --bin teeup-gateway
 
-# ---- Stage 2: Build NVIDIA Attestation SDK (libnvat + nvattest CLI) ----
-FROM ubuntu:24.04 AS nvat-builder
-
-ENV DEBIAN_FRONTEND=noninteractive
-ARG NVAT_REPO=https://github.com/NVIDIA/attestation-sdk.git
-# Pin NVAT_REF to a specific release tag or commit SHA in CI for reproducible builds.
-ARG NVAT_REF=main
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    ca-certificates \
-    clang \
-    cmake \
-    curl \
-    git \
-    libclang-dev \
-    libcurl4-openssl-dev \
-    libssl-dev \
-    libxml2-dev \
-    libxmlsec1-dev \
-    libxmlsec1-openssl \
-    pkg-config \
-    zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# NVIDIA's C++ SDK uses Corrosion to build an embedded Rust component.
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-ENV PATH="/root/.cargo/bin:${PATH}"
-
-WORKDIR /opt
-RUN git clone --depth 1 --branch "${NVAT_REF}" "${NVAT_REPO}" attestation-sdk
-
-WORKDIR /opt/attestation-sdk/nv-attestation-sdk-cpp
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build -j"$(nproc)" \
-    && cmake --install build
-
-WORKDIR /opt/attestation-sdk/nv-attestation-cli
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build -j"$(nproc)" \
-    && cmake --install build
-
-# ---- Stage 3: Minimal Ubuntu 24.04 Runtime ----
+# ---- Stage 2: Minimal Ubuntu 24.04 Runtime + Official NVIDIA Attestation SDK ----
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libcurl4 \
-    libgomp1 \
-    libssl3 \
-    libxml2 \
-    libxmlsec1 \
-    libxmlsec1-openssl \
+    curl \
+    && curl -fsSL -o /tmp/cuda-keyring.deb \
+       https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb \
+    && dpkg -i /tmp/cuda-keyring.deb \
+    && rm -f /tmp/cuda-keyring.deb \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       libnvat \
+       nvattest \
+    && apt-get purge -y --auto-remove curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=rust-builder /src/target/release/teeup-gateway /usr/local/bin/teeup-gateway
-COPY --from=nvat-builder /usr/local/bin/nvattest /usr/local/bin/nvattest
-COPY --from=nvat-builder /usr/local/lib/libnvat* /usr/local/lib/
 COPY deploy/scripts/collect_nvidia_evidence.py /usr/local/bin/collect_nvidia_evidence.py
 RUN chmod +x /usr/local/bin/collect_nvidia_evidence.py \
     && ldconfig \
-    && nvattest --help >/dev/null \
+    && nvattest version \
     && teeup-gateway --help >/dev/null
 
 # NOTE: Connecting to `/var/run/dstack.sock` inside a CVM requires UID/GID permissions matching
