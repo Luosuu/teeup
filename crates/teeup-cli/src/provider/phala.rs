@@ -86,7 +86,11 @@ impl CloudProvider for PhalaProvider {
             }
 
             let stdout = String::from_utf8_lossy(&output.stdout);
-            parse_phala_deploy_output(&stdout, &cvm_name)
+            let (id, fallback_url) = parse_phala_deploy_output(&stdout, &cvm_name);
+            let resolved_url = fetch_phala_cvm_endpoint(&api_key, &id)
+                .await
+                .unwrap_or(fallback_url);
+            (id, resolved_url)
         };
 
         Ok(ProvisionedInstance {
@@ -200,6 +204,47 @@ fn read_key_from_dotenv(path: &Path, keys: &[&str]) -> Option<String> {
     None
 }
 
+async fn fetch_phala_cvm_endpoint(api_key: &str, cvm_id: &str) -> Option<String> {
+    let mut cmd = Command::new("phala");
+    apply_phala_auth_env(&mut cmd, api_key);
+    let output = cmd
+        .args(["cvms", "get", cvm_id, "--json"])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    extract_phala_cvm_endpoint(&body)
+}
+
+fn extract_phala_cvm_endpoint(json_str: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json_str).ok()?;
+    if let Some(endpoints) = v.get("endpoints").and_then(|e| e.as_array()) {
+        for ep in endpoints {
+            if let Some(app_url) = ep.get("app").and_then(|s| s.as_str()) {
+                if app_url.contains("-9000.") {
+                    return Some(app_url.to_string());
+                }
+            }
+        }
+        if let Some(first) = endpoints
+            .first()
+            .and_then(|ep| ep.get("app"))
+            .and_then(|s| s.as_str())
+        {
+            return Some(first.to_string());
+        }
+    }
+    let app_id = v.get("app_id").and_then(|s| s.as_str())?;
+    let base_domain = v
+        .get("gateway")
+        .and_then(|g| g.get("base_domain"))
+        .and_then(|s| s.as_str())?;
+    Some(format!("https://{app_id}-9000.{base_domain}"))
+}
+
 fn parse_phala_deploy_output(stdout: &str, fallback_name: &str) -> (String, String) {
     if let Ok(v) = serde_json::from_str::<Value>(stdout) {
         let id = v
@@ -238,5 +283,20 @@ mod tests {
         assert_eq!(got.as_deref(), Some("tok123"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_live_phala_endpoint_from_cvms_get_json() {
+        let sample = r#"{
+            "app_id": "8be2a7aace2931eb91db9f99aecf9acb4b9689b4",
+            "gateway": {"base_domain": "dstack-pha1-prod5.phala.network"},
+            "endpoints": [
+                {"app": "https://8be2a7aace2931eb91db9f99aecf9acb4b9689b4-9000.dstack-pha1-prod5.phala.network"}
+            ]
+        }"#;
+        assert_eq!(
+            extract_phala_cvm_endpoint(sample).as_deref(),
+            Some("https://8be2a7aace2931eb91db9f99aecf9acb4b9689b4-9000.dstack-pha1-prod5.phala.network")
+        );
     }
 }
