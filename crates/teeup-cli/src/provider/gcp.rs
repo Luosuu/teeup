@@ -2,19 +2,25 @@ use std::{collections::BTreeMap, fs};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use serde_json::Value;
 use tokio::process::Command;
 
 use crate::{
     provider::{
-        CloudProvider, DeploySpec, ProviderStatus, ProvisionedInstance, render_cvm_cloud_init,
+        CloudProvider, DeploySpec, ProviderStatus, ProvisionedInstance,
+        render_cvm_cloud_init_with_options,
     },
     state::SessionRecord,
 };
 
-/// Google Cloud Platform Confidential VM provider (`a3-highgpu-1g`: Intel TDX + NVIDIA H100 CC).
-/// Currently supports `--dry-run` manifest/command generation; live provisioning is gated
-/// fail-closed until native Linux ConfigFS TSM (`/sys/kernel/config/tsm/report`) TDX quote
-/// collection is added to `teeup-gateway` (preventing accidental billing for unverified VMs).
+const GCP_FIREWALL_RULE: &str = "teeup-allow-gateway-9000";
+const GCP_NETWORK_TAG: &str = "teeup-gateway";
+
+/// Google Cloud Platform Confidential VM provider (`a3-highgpu-1g`: Intel TDX + NVIDIA H100 CC,
+/// billed per-second after 1-minute minimum, ideal for ephemeral idle auto-teardown).
+///
+/// Also supports CPU-only Intel TDX shapes (e.g. `--gpu-type c3-standard-4`) for low-cost
+/// hardware TDX ConfigFS TSM verification.
 pub struct GcpProvider;
 
 #[async_trait]
@@ -32,32 +38,84 @@ impl CloudProvider for GcpProvider {
             .gpu_type
             .clone()
             .unwrap_or_else(|| "a3-highgpu-1g".to_string());
+        let enable_gpu = is_gcp_gpu_machine(&machine_type);
+        let provisioning_model = resolve_gcp_provisioning_model(&machine_type);
+        let boot_disk_size = if enable_gpu { "100GB" } else { "30GB" };
         let instance_name = format!("teeup-{}", spec.name);
 
         let cloud_init_path = spec.workdir.join("cloud-init.yaml");
-        fs::write(&cloud_init_path, render_cvm_cloud_init(spec, "linux-tdx")?)?;
-
-        if !spec.dry_run {
-            bail!(
-                "GCP live provisioning is fail-closed until native Linux TSM TDX quote collection is implemented in teeup-gateway (use `--cloud phala` for live Intel TDX + H100 CC, or pass `--dry-run` to inspect the generated cloud-init at {})",
-                cloud_init_path.display()
-            );
-        }
+        fs::write(
+            &cloud_init_path,
+            render_cvm_cloud_init_with_options(spec, "linux-tdx", enable_gpu)?,
+        )?;
 
         let metadata_arg = format!("user-data={}", cloud_init_path.display());
-        println!("[dry-run] Wrote GCP cloud-init: {}", cloud_init_path.display());
-        println!(
-            "[dry-run] Preview command: gcloud compute instances create {instance_name} \\\n  --zone={zone} \\\n  --machine-type={machine_type} \\\n  --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \\\n  --confidential-compute-type=TDX \\\n  --maintenance-policy=TERMINATE \\\n  --metadata-from-file={metadata_arg} \\\n  --tags=teeup-gateway \\\n  --format=json"
-        );
+        let mut create_args = vec![
+            "compute".to_string(),
+            "instances".to_string(),
+            "create".to_string(),
+            instance_name.clone(),
+            format!("--zone={zone}"),
+            format!("--machine-type={machine_type}"),
+            "--image-family=ubuntu-2404-lts-amd64".to_string(),
+            "--image-project=ubuntu-os-cloud".to_string(),
+            "--confidential-compute-type=TDX".to_string(),
+            "--maintenance-policy=TERMINATE".to_string(),
+            format!("--boot-disk-size={boot_disk_size}"),
+            format!("--metadata-from-file={metadata_arg}"),
+            format!("--tags={GCP_NETWORK_TAG}"),
+            "--format=json".to_string(),
+        ];
+        if let Some(model) = &provisioning_model {
+            create_args.push(format!("--provisioning-model={model}"));
+        }
+
+        let remote_gateway_url = if spec.dry_run {
+            println!("[dry-run] Wrote GCP cloud-init: {}", cloud_init_path.display());
+            println!("[dry-run] Would run: gcloud {}", create_args.join(" "));
+            "http://<gcp-external-ip>:9000".to_string()
+        } else {
+            ensure_gcp_firewall_rule().await?;
+
+            let output = Command::new("gcloud")
+                .args(&create_args)
+                .output()
+                .await
+                .context(
+                    "failed to run `gcloud compute instances create` (install Google Cloud CLI and run `gcloud auth login && gcloud config set project <PROJECT_ID>`)",
+                )?;
+
+            if !output.status.success() {
+                bail!(
+                    "gcloud compute instances create failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let external_ip = extract_gcp_external_ip(&stdout).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "GCP instance '{instance_name}' created, but no external natIP was found in `gcloud` JSON output"
+                )
+            })?;
+            format!("http://{external_ip}:9000")
+        };
 
         Ok(ProvisionedInstance {
             instance_id: instance_name,
-            remote_gateway_url: "http://<gcp-external-ip>:9000".to_string(),
+            remote_gateway_url,
             allow_mock_attestation: false,
             expected_mock_signer_b64: None,
             expected_measurement: None,
             resolved_model_digest: spec.model_digest.clone(),
-            metadata: BTreeMap::from([("zone".to_string(), zone)]),
+            metadata: BTreeMap::from([
+                ("zone".to_string(), zone),
+                ("machine_type".to_string(), machine_type),
+                (
+                    "cloud_init_path".to_string(),
+                    cloud_init_path.display().to_string(),
+                ),
+            ]),
         })
     }
 
@@ -115,5 +173,116 @@ impl CloudProvider for GcpProvider {
             );
         }
         Ok(())
+    }
+}
+
+/// Returns true for GCP GPU-attached machine types (e.g. `a3-highgpu-1g`, `a3-megagpu-8g`, `g2-*`),
+/// and false for CPU-only TDX shapes (e.g. `c3-standard-4`).
+pub fn is_gcp_gpu_machine(machine_type: &str) -> bool {
+    let lower = machine_type.trim().to_ascii_lowercase();
+    lower.starts_with("a3-")
+        || lower.starts_with("a2-")
+        || lower.starts_with("a4-")
+        || lower.starts_with("g2-")
+        || lower.contains("gpu")
+}
+
+/// Determines the GCP provisioning model (`SPOT` vs `STANDARD`).
+/// Respects `TEEUP_GCP_PROVISIONING_MODEL`; defaults to `SPOT` for single/small A3 High GPU VMs
+/// (`a3-highgpu-1g`/`2g`/`4g`), where GCP typically requires Spot or Flex-start reservations.
+pub fn resolve_gcp_provisioning_model(machine_type: &str) -> Option<String> {
+    if let Ok(explicit) = std::env::var("TEEUP_GCP_PROVISIONING_MODEL") {
+        let trimmed = explicit.trim().to_ascii_uppercase();
+        if trimmed == "STANDARD" || trimmed.is_empty() {
+            return None;
+        }
+        return Some(trimmed);
+    }
+    let lower = machine_type.trim().to_ascii_lowercase();
+    if lower == "a3-highgpu-1g" || lower == "a3-highgpu-2g" || lower == "a3-highgpu-4g" {
+        Some("SPOT".to_string())
+    } else {
+        None
+    }
+}
+
+async fn ensure_gcp_firewall_rule() -> Result<()> {
+    let check = Command::new("gcloud")
+        .args([
+            "compute",
+            "firewall-rules",
+            "describe",
+            GCP_FIREWALL_RULE,
+            "--format=value(name)",
+        ])
+        .output()
+        .await
+        .context(
+            "failed to run `gcloud` (install Google Cloud CLI and run `gcloud auth login && gcloud config set project <PROJECT_ID>`)",
+        )?;
+    if check.status.success() {
+        return Ok(());
+    }
+
+    let create = Command::new("gcloud")
+        .args([
+            "compute",
+            "firewall-rules",
+            "create",
+            GCP_FIREWALL_RULE,
+            "--allow=tcp:9000",
+            &format!("--target-tags={GCP_NETWORK_TAG}"),
+            "--description=Allow encrypted teeup-gateway traffic on port 9000",
+        ])
+        .output()
+        .await
+        .context("failed to run `gcloud compute firewall-rules create`")?;
+    if !create.status.success() {
+        let stderr = String::from_utf8_lossy(&create.stderr);
+        if !stderr.contains("already exists") {
+            bail!(
+                "failed to create GCP firewall rule '{GCP_FIREWALL_RULE}': {}",
+                stderr.trim()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Extracts the external IPv4 (`natIP`) from `gcloud compute instances create --format=json`.
+pub fn extract_gcp_external_ip(json_str: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(json_str).ok()?;
+    let instance = parsed.as_array().and_then(|a| a.first()).unwrap_or(&parsed);
+    instance
+        .pointer("/networkInterfaces/0/accessConfigs/0/natIP")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_gcp_external_ip_from_gcloud_json() {
+        let sample = r#"[{
+            "name": "teeup-test",
+            "status": "RUNNING",
+            "networkInterfaces": [{
+                "accessConfigs": [{"natIP": "34.123.45.67"}]
+            }]
+        }]"#;
+        assert_eq!(
+            extract_gcp_external_ip(sample).as_deref(),
+            Some("34.123.45.67")
+        );
+    }
+
+    #[test]
+    fn classifies_gcp_gpu_and_cpu_tdx_shapes() {
+        assert!(is_gcp_gpu_machine("a3-highgpu-1g"));
+        assert!(!is_gcp_gpu_machine("c3-standard-4"));
     }
 }

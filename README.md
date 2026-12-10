@@ -147,42 +147,61 @@ flowchart LR
 
 ## Cloud Providers
 
-| Provider (`--cloud`) | Confidential Stack | Status | Notes |
-| :--- | :--- | :--- | :--- |
-| **`local`** | Built-in mock TEE + HPKE | ✅ Ready | Instant local dev & CI, supports `--local-upstream` (Ollama/vLLM) |
-| **`docker`** | Local Docker Compose + vLLM | ✅ Ready | Hardened compose stack with GPU passthrough |
-| **`phala`** | Phala Cloud `dstack` (Intel TDX + NVIDIA CC) | ✅ Live-verified | End-to-end verified on live Phala Intel TDX (`dstack-0.6.7`); uses `phala` CLI & `PHALA_CLOUD_API_KEY` |
-| **`gcp`** | GCP Confidential VM (`a3-highgpu-1g`, TDX + H100) | 🧪 `--dry-run` preview | Renders hardened cloud-init & compose; live provisioning gated until native Linux TSM TDX collector lands |
-| **`azure`** | Azure Confidential VM (`Standard_NCC40ads_H100_v5`, SEV-SNP + H100) | 🧪 `--dry-run` preview | Renders hardened cloud-init & compose; live provisioning gated until AMD SEV-SNP verifier lands |
+| Provider (`--cloud`) | Confidential Stack | Billing Granularity | Status | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`gcp`** | GCP Confidential VM (`a3-highgpu-1g`, Intel TDX + H100 CC) | **Per-second** (1-min min) | ✅ Ready | Native Linux ConfigFS TSM (`/sys/kernel/config/tsm/report`) + `gcloud`; ideal for ephemeral `--idle-timeout` |
+| **`phala`** | Phala Cloud `dstack` (Intel TDX + NVIDIA CC) | CPU hourly / GPU 24h min | ✅ Live-verified | Verified live on Intel TDX (`dstack-0.6.7`); GPU TEE best for always-on nodes (`--idle-timeout 0`) |
+| **`local`** | Built-in mock TEE + HPKE | Free | ✅ Ready | Instant local dev & CI, supports `--local-upstream` (Ollama/vLLM) |
+| **`docker`** | Local Docker Compose + vLLM | Local hardware | ✅ Ready | Hardened compose stack with GPU passthrough |
+| **`azure`** | Azure Confidential VM (`Standard_NCC40ads_H100_v5`, SEV-SNP + H100) | Per-second | 🧪 `--dry-run` preview | Renders hardened cloud-init & compose; live provisioning gated until AMD SEV-SNP verifier lands |
 
 ### Prebuilt Container Images (GHCR + SLSA Attestations)
 
 Published automatically via [`.github/workflows/release-gateway.yml`](.github/workflows/release-gateway.yml) with Sigstore SLSA build provenance:
 
-- **`ghcr.io/luosuu/teeup-gateway:latest`** — Ubuntu 24.04 runtime bundling `teeup-gateway` + NVIDIA's official signed `nvattest` & `libnvat` packages for GPU Confidential Computing (`dstack-tdx` + `nvattest`).
+- **`ghcr.io/luosuu/teeup-gateway:latest`** — Ubuntu 24.04 runtime bundling `teeup-gateway` (`linux-tdx` ConfigFS TSM + `dstack-tdx`) + NVIDIA's official signed `nvattest` & `libnvat` packages for GPU Confidential Computing.
 - **`ghcr.io/luosuu/teeup-gateway:distroless-latest`** — Minimal `distroless/cc-debian12:nonroot` image for CPU-only Intel TDX deployments.
 
-### Deploying on Phala Cloud
+### Deploying on GCP Confidential VM (Per-Second Ephemeral H100 CC)
 
 ```bash
-# 1. Authenticate (or store PHALA_CLOUD_API_KEY / PHALA_API_TOKEN in ./.env)
-export PHALA_CLOUD_API_KEY="your-phala-api-key"
+# 1. Authenticate Google Cloud CLI once
+gcloud auth login
+gcloud config set project YOUR_GCP_PROJECT_ID
 
-# 2. Preview the generated dstack compose manifest & CLI command without spending credits
+# 2. Preview generated cloud-init & gcloud command (no resources created)
 teeup up \
-  --cloud phala \
+  --cloud gcp \
+  --region us-central1-a \
+  --gpu-type a3-highgpu-1g \
   --model Qwen/Qwen2.5-7B-Instruct \
-  --gpu-type h200.small \
-  --idle-timeout 10m \
+  --idle-timeout 15m \
   --dry-run
 
-# 3. Launch live, verify hardware attestation, and pin your enclave measurement in production
+# 3. Launch live (per-second billing, auto-destroyed after 15m idle or Ctrl-C)
+teeup up \
+  --cloud gcp \
+  --region us-central1-a \
+  --gpu-type a3-highgpu-1g \
+  --model Qwen/Qwen2.5-7B-Instruct \
+  --expected-measurement "tdx:mrtd=...:rtmr0=...:rtmr1=...:rtmr2=...:rtmr3=..." \
+  --idle-timeout 15m
+```
+
+> **Tip (Low-cost GCP Intel TDX smoke test):** Pass `--gpu-type c3-standard-4 --allow-no-gpu-attestation --insecure-allow-any-measurement` to verify live GCP Intel TDX ConfigFS TSM attestation for pennies before launching an `a3-highgpu-1g` H100 instance.
+
+### Deploying on Phala Cloud (`dstack`)
+
+```bash
+# Authenticate via PHALA_CLOUD_API_KEY / PHALA_API_TOKEN (or ./.env)
+export PHALA_CLOUD_API_KEY="your-phala-api-key"
+
 teeup up \
   --cloud phala \
   --model Qwen/Qwen2.5-7B-Instruct \
   --gpu-type h200.small \
   --expected-measurement "tdx:mrtd=...:rtmr0=...:rtmr1=...:rtmr2=...:compose=..." \
-  --idle-timeout 15m
+  --idle-timeout 0
 ```
 
 > **Tip (First-time bootstrap):** On your first launch of a new image/compose, pass `--insecure-allow-any-measurement` once to inspect the verified canonical measurement returned by `/_teeup/status`, then pin it with `--expected-measurement` for all subsequent sessions.
@@ -256,7 +275,7 @@ crates/
 ### Development & Testing
 
 ```bash
-# Run the full workspace unit & end-to-end test suite (26 tests)
+# Run the full workspace unit & end-to-end test suite (29 tests)
 cargo test --workspace
 
 # Build standalone gateway or proxy binaries

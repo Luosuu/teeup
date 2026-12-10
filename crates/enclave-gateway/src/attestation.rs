@@ -1,4 +1,13 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -23,6 +32,13 @@ use crate::gpu_attestation::GpuEvidenceCollector;
 
 const DSTACK_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DSTACK_RESPONSE_BYTES: usize = 1024 * 1024;
+const TSM_REPORT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_TSM_QUOTE_BYTES: usize = 1024 * 1024;
+
+/// Default Linux kernel ConfigFS TSM report directory (Linux >= 6.7, GCP Confidential VM TDX, bare-metal TDX).
+pub const DEFAULT_TSM_REPORT_DIR: &str = "/sys/kernel/config/tsm/report";
+
+static TSM_REPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Remote hardware (or mock) attestation evidence provider executed inside the CVM.
 #[async_trait]
@@ -244,6 +260,122 @@ impl AttestationProvider for DstackAttestationProvider {
     }
 }
 
+/// Native Linux Intel TDX attestation provider using the kernel ConfigFS TSM interface
+/// (`/sys/kernel/config/tsm/report`, Linux >= 6.7), compatible with GCP Confidential VMs
+/// (`a3-highgpu-1g` / `c3-standard-*` with `--confidential-compute-type=TDX`) and standard
+/// Linux TDX hosts without `dstack`.
+pub struct LinuxTsmTdxAttestationProvider {
+    tsm_report_dir: PathBuf,
+    gpu_collector: Arc<dyn GpuEvidenceCollector>,
+}
+
+impl LinuxTsmTdxAttestationProvider {
+    pub fn new(tsm_report_dir: PathBuf, gpu_collector: Arc<dyn GpuEvidenceCollector>) -> Self {
+        Self {
+            tsm_report_dir,
+            gpu_collector,
+        }
+    }
+
+    async fn fetch_tdx_quote(&self, report_data: &[u8; 64]) -> Result<Vec<u8>> {
+        let root = self.tsm_report_dir.clone();
+        let rd = *report_data;
+        let fut = tokio::task::spawn_blocking(move || read_linux_tsm_tdx_quote(&root, &rd));
+        tokio::time::timeout(TSM_REPORT_TIMEOUT, fut)
+            .await
+            .context("Linux ConfigFS TSM quote generation timed out")?
+            .context("Linux ConfigFS TSM blocking task panicked")?
+    }
+}
+
+struct TsmDirGuard(PathBuf);
+
+impl Drop for TsmDirGuard {
+    fn drop(&mut self) {
+        // ConfigFS report items MUST be removed via rmdir (not recursive deletion).
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn read_linux_tsm_tdx_quote(tsm_root: &Path, report_data: &[u8; 64]) -> Result<Vec<u8>> {
+    if !tsm_root.is_dir() {
+        bail!(
+            "Linux ConfigFS TSM directory '{}' does not exist (ensure configfs is mounted and running on a Linux >= 6.7 Intel TDX Confidential VM)",
+            tsm_root.display()
+        );
+    }
+
+    let seq = TSM_REPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let report_dir = tsm_root.join(format!("teeup-{}-{seq}", std::process::id()));
+    std::fs::create_dir(&report_dir).with_context(|| {
+        format!(
+            "failed to create ConfigFS TSM report item '{}' (need write permission on {})",
+            report_dir.display(),
+            tsm_root.display()
+        )
+    })?;
+    let _guard = TsmDirGuard(report_dir.clone());
+    read_tsm_report_dir(&report_dir, report_data)
+}
+
+fn read_tsm_report_dir(report_dir: &Path, report_data: &[u8; 64]) -> Result<Vec<u8>> {
+    let provider_path = report_dir.join("provider");
+    let provider = std::fs::read_to_string(&provider_path)
+        .with_context(|| format!("failed reading TSM provider from '{}'", provider_path.display()))?;
+    let provider = provider.trim();
+    if !provider.to_ascii_lowercase().starts_with("tdx") {
+        bail!(
+            "unsupported ConfigFS TSM provider '{provider}' (expected Intel TDX provider such as 'tdx_guest')"
+        );
+    }
+
+    // ConfigFS binary attributes are pre-created by the kernel; open write-only without O_CREAT/O_TRUNC.
+    let inblob_path = report_dir.join("inblob");
+    let mut inblob = OpenOptions::new()
+        .write(true)
+        .open(&inblob_path)
+        .with_context(|| format!("failed opening TSM inblob '{}'", inblob_path.display()))?;
+    inblob
+        .write_all(report_data)
+        .context("failed writing 64-byte report_data to TSM inblob")?;
+    drop(inblob);
+
+    let outblob_path = report_dir.join("outblob");
+    let outblob = std::fs::File::open(&outblob_path)
+        .with_context(|| format!("failed opening TSM outblob '{}'", outblob_path.display()))?;
+    let mut quote_bytes = Vec::new();
+    outblob
+        .take((MAX_TSM_QUOTE_BYTES + 1) as u64)
+        .read_to_end(&mut quote_bytes)
+        .context("failed reading Intel TDX quote from TSM outblob (is host QGS/vsock reachable?)")?;
+
+    if quote_bytes.is_empty() {
+        bail!("Linux ConfigFS TSM returned an empty TDX quote");
+    }
+    if quote_bytes.len() > MAX_TSM_QUOTE_BYTES {
+        bail!("Linux ConfigFS TSM quote exceeds 1 MiB safety limit");
+    }
+
+    Ok(quote_bytes)
+}
+
+#[async_trait]
+impl AttestationProvider for LinuxTsmTdxAttestationProvider {
+    async fn generate_evidence(
+        &self,
+        report_data: &[u8; 64],
+        gpu_nonce: &[u8; 32],
+    ) -> Result<(TeeType, CpuEvidence, Option<GpuEvidence>)> {
+        let quote_bytes = self.fetch_tdx_quote(report_data).await?;
+        let cpu_evidence = CpuEvidence::IntelTdx {
+            quote_b64: B64.encode(quote_bytes),
+            event_log_json: None,
+        };
+        let gpu_evidence = self.gpu_collector.collect(gpu_nonce).await?;
+        Ok((TeeType::IntelTdx, cpu_evidence, gpu_evidence))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +457,28 @@ mod tests {
         assert_eq!(tee2, TeeType::DstackTdx);
         assert!(matches!(cpu_ev2, CpuEvidence::IntelTdx { .. }));
         let _ = std::fs::remove_file(&legacy_sock);
+    }
+
+    #[test]
+    fn linux_tsm_reads_tdx_quote_and_rejects_non_tdx_provider() {
+        let dir = std::env::temp_dir().join(format!("teeup-tsm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rd = [0x42u8; 64];
+        std::fs::write(dir.join("provider"), "tdx_guest\n").unwrap();
+        std::fs::write(dir.join("inblob"), b"").unwrap();
+        std::fs::write(dir.join("outblob"), b"\x04\x00\x02\x00tdx-quote-bytes").unwrap();
+
+        let quote = read_tsm_report_dir(&dir, &rd).unwrap();
+        assert_eq!(quote, b"\x04\x00\x02\x00tdx-quote-bytes");
+        assert_eq!(std::fs::read(dir.join("inblob")).unwrap(), rd);
+
+        // Fail-closed on non-TDX provider (e.g. sev_guest)
+        std::fs::write(dir.join("provider"), "sev_guest\n").unwrap();
+        let err = read_tsm_report_dir(&dir, &rd).unwrap_err().to_string();
+        assert!(err.contains("unsupported ConfigFS TSM provider"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

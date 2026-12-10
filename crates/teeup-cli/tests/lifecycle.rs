@@ -190,8 +190,13 @@ async fn cloud_providers_render_safe_manifests_and_gate_unfinished_live_backends
             assert!(content.contains("/var/run/dstack.sock"));
             assert!(content.contains("nvattest"));
         }
-        if cloud == "gcp" || cloud == "azure" {
-            // P0-6 regression: Live provisioning MUST fail closed so unverified/mock VMs are never billed
+        if cloud == "gcp" {
+            assert!(content.contains("/sys/kernel/config/tsm/report"));
+            assert!(content.contains("linux-tdx"));
+            assert!(content.contains("nvattest"));
+        }
+        if cloud == "azure" {
+            // P0-6 regression: Live Azure provisioning MUST fail closed until AMD SEV-SNP verifier is enabled
             let mut live_spec = spec.clone();
             live_spec.dry_run = false;
             assert!(provider.up(&live_spec).await.is_err());

@@ -3,7 +3,10 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use teeup_gateway::{
-    attestation::{AttestationProvider, DstackAttestationProvider, MockAttestationProvider},
+    attestation::{
+        AttestationProvider, DEFAULT_TSM_REPORT_DIR, DstackAttestationProvider,
+        LinuxTsmTdxAttestationProvider, MockAttestationProvider,
+    },
     gpu_attestation::{
         CommandGpuCollector, DEFAULT_NRAS_ATTEST_GPU_URL, GpuEvidenceCollector, NoopGpuCollector,
         NvattestCollector,
@@ -17,6 +20,7 @@ use tracing_subscriber::EnvFilter;
 enum TeeMode {
     Mock,
     DstackTdx,
+    LinuxTdx,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -74,6 +78,10 @@ struct Args {
     /// dstack guest agent Unix socket path (used in dstack-tdx mode).
     #[arg(long, env = "TEEUP_DSTACK_SOCKET", default_value = "/var/run/dstack.sock")]
     dstack_socket: String,
+
+    /// Linux kernel ConfigFS TSM report directory (used in linux-tdx mode on GCP / bare-metal TDX).
+    #[arg(long, env = "TEEUP_TSM_REPORT_DIR", default_value = DEFAULT_TSM_REPORT_DIR)]
+    tsm_report_dir: PathBuf,
 
     /// GPU Confidential Computing attestation mode (used in non-mock TEE modes).
     #[arg(long, env = "TEEUP_GPU_MODE", value_enum, default_value_t = GpuAttestationMode::Nvattest)]
@@ -143,40 +151,24 @@ async fn main() -> Result<()> {
             Arc::new(mock)
         }
         TeeMode::DstackTdx => {
-            let gpu_collector: Arc<dyn GpuEvidenceCollector> = match args.gpu_mode {
-                GpuAttestationMode::Nvattest => {
-                    tracing::info!(
-                        nvattest_bin = %args.nvattest_bin,
-                        nras_url = %args.nras_url,
-                        "GPU CC attestation enabled via NVIDIA nvattest + NRAS"
-                    );
-                    Arc::new(NvattestCollector::new(
-                        args.nvattest_bin.clone(),
-                        args.nras_url.clone(),
-                        "3.0".to_string(),
-                        args.nvidia_service_key.clone(),
-                        args.gpu_arch.clone(),
-                    )?)
-                }
-                GpuAttestationMode::Command => {
-                    let Some(cmd) = args.gpu_evidence_cmd.clone() else {
-                        bail!("--gpu-mode command requires --gpu-evidence-cmd <path>");
-                    };
-                    tracing::info!(cmd = %cmd, "GPU CC attestation enabled via custom command");
-                    Arc::new(CommandGpuCollector::new(cmd))
-                }
-                GpuAttestationMode::None => {
-                    tracing::warn!("GPU CC attestation disabled (--gpu-mode none)");
-                    Arc::new(NoopGpuCollector)
-                }
-            };
-
+            let gpu_collector = build_gpu_collector(&args)?;
             tracing::info!(
                 socket = %args.dstack_socket,
                 "using dstack Intel TDX attestation provider"
             );
             Arc::new(DstackAttestationProvider::new(
                 args.dstack_socket.clone(),
+                gpu_collector,
+            ))
+        }
+        TeeMode::LinuxTdx => {
+            let gpu_collector = build_gpu_collector(&args)?;
+            tracing::info!(
+                tsm_report_dir = %args.tsm_report_dir.display(),
+                "using native Linux ConfigFS TSM Intel TDX attestation provider"
+            );
+            Arc::new(LinuxTsmTdxAttestationProvider::new(
+                args.tsm_report_dir.clone(),
                 gpu_collector,
             ))
         }
@@ -210,4 +202,34 @@ async fn main() -> Result<()> {
     tracing::info!(listen = %args.listen, "teeup-gateway listening (zero-log mode)");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn build_gpu_collector(args: &Args) -> Result<Arc<dyn GpuEvidenceCollector>> {
+    match args.gpu_mode {
+        GpuAttestationMode::Nvattest => {
+            tracing::info!(
+                nvattest_bin = %args.nvattest_bin,
+                nras_url = %args.nras_url,
+                "GPU CC attestation enabled via NVIDIA nvattest + NRAS"
+            );
+            Ok(Arc::new(NvattestCollector::new(
+                args.nvattest_bin.clone(),
+                args.nras_url.clone(),
+                "3.0".to_string(),
+                args.nvidia_service_key.clone(),
+                args.gpu_arch.clone(),
+            )?))
+        }
+        GpuAttestationMode::Command => {
+            let Some(cmd) = args.gpu_evidence_cmd.clone() else {
+                bail!("--gpu-mode command requires --gpu-evidence-cmd <path>");
+            };
+            tracing::info!(cmd = %cmd, "GPU CC attestation enabled via custom command");
+            Ok(Arc::new(CommandGpuCollector::new(cmd)))
+        }
+        GpuAttestationMode::None => {
+            tracing::warn!("GPU CC attestation disabled (--gpu-mode none)");
+            Ok(Arc::new(NoopGpuCollector))
+        }
+    }
 }
