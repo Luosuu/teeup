@@ -10,7 +10,7 @@ use teeup_protocol::{attestation::GpuEvidence, is_loopback_url};
 /// Official NVIDIA Remote Attestation Service (NRAS) v4 GPU endpoint.
 pub const DEFAULT_NRAS_ATTEST_GPU_URL: &str = "https://nras.attestation.nvidia.com/v4/attest/gpu";
 
-const GPU_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const GPU_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_NRAS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Pluggable GPU Confidential Computing evidence collector executed inside the CVM.
@@ -50,7 +50,7 @@ impl NvattestCollector {
     ) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20));
+            .timeout(Duration::from_secs(15));
         if is_loopback_url(&nras_url) {
             builder = builder.no_proxy();
         }

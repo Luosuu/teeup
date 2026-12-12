@@ -172,9 +172,10 @@ struct UpArgs {
     #[arg(long)]
     nras_jwks_url: Option<String>,
 
-    /// Maximum seconds to wait for remote enclave `/healthz` readiness.
-    #[arg(long, default_value_t = 180)]
-    ready_timeout_secs: u64,
+    /// Maximum seconds to wait for remote enclave `/healthz` readiness
+    /// (defaults to 600s for cloud providers and 180s for local/docker).
+    #[arg(long)]
+    ready_timeout_secs: Option<u64>,
 
     /// Render cloud deployment manifests & commands without provisioning real resources.
     #[arg(long, default_value_t = false)]
@@ -232,6 +233,11 @@ async fn cmd_up(args: UpArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| generate_session_name(&args.model));
     let session_name = validate_session_name(&raw_name)?;
+    if !args.dry_run && store.load(&session_name)?.is_some() {
+        bail!(
+            "session '{session_name}' already exists; run `teeup down {session_name}` first or choose a different --name"
+        );
+    }
     let workdir = store.workdir_for(&session_name)?;
 
     let spec = DeploySpec {
@@ -317,7 +323,11 @@ async fn attach_verify_and_bind(
     session: &SessionRecord,
     provisioned: ProvisionedInstance,
 ) -> Result<(Arc<AttestedClient>, VerifiedEnclave, TcpListener)> {
-    wait_for_gateway_ready(&provisioned.remote_gateway_url, args.ready_timeout_secs).await?;
+    let ready_timeout = args.ready_timeout_secs.unwrap_or(match args.cloud {
+        CloudTarget::Local | CloudTarget::Docker => 180,
+        CloudTarget::Phala | CloudTarget::Gcp | CloudTarget::Azure => 600,
+    });
+    wait_for_gateway_ready(&provisioned.remote_gateway_url, ready_timeout).await?;
 
     let mut allowed_measurements = args.expected_measurements.clone();
     if allowed_measurements.is_empty() {

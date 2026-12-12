@@ -183,7 +183,7 @@ async fn get_attestation(
     let gpu_nonce = compute_gpu_nonce(&report_data);
 
     let result = tokio::time::timeout(
-        Duration::from_secs(25),
+        Duration::from_secs(40),
         state.attestation.generate_evidence(&report_data, &gpu_nonce),
     )
     .await;

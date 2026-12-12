@@ -67,6 +67,25 @@ fn reject_control_chars(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates external CLI arguments (`instance_id`, `gpu_type`, `region`/`zone`) against
+/// option-injection (leading `-`) and unsafe characters.
+pub fn validate_cli_arg(label: &str, value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("invalid {label}: value cannot be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("invalid {label} '{trimmed}': leading '-' is not allowed");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        bail!("invalid {label} '{trimmed}': contains unsupported characters");
+    }
+    Ok(())
+}
+
 /// Renders a hardened Compose manifest (valid JSON, which Docker Compose / dstack parse natively
 /// as YAML 1.2 without any string-interpolation YAML injection surface!).
 ///
@@ -186,103 +205,7 @@ pub fn render_confidential_compose(spec: &DeploySpec, dstack_tdx: bool) -> Resul
     Ok(serde_json::to_string_pretty(&doc)?)
 }
 
-/// Renders a deterministic bash startup script for GCP Confidential VMs (`--metadata-from-file=startup-script=...`).
-/// Writes a JSON-encoded Docker Compose file via a single-quoted heredoc so no shell/YAML injection is possible.
-pub fn render_gcp_startup_script(spec: &DeploySpec, enable_gpu: bool) -> Result<String> {
-    reject_control_chars("model_id", &spec.model_id)?;
-    let compose_json = render_confidential_compose(spec, false)?;
-    let mut doc: Value = serde_json::from_str(&compose_json)?;
-
-    if let Some(gw) = doc
-        .pointer_mut("/services/teeup-gateway")
-        .and_then(|v| v.as_object_mut())
-    {
-        if let Some(env) = gw.get_mut("environment").and_then(|v| v.as_object_mut()) {
-            env.insert("TEEUP_TEE_MODE".into(), json!("linux-tdx"));
-            env.insert("TEEUP_TSM_REPORT_DIR".into(), json!("/tsm-report"));
-            if enable_gpu {
-                env.insert("TEEUP_GPU_MODE".into(), json!("nvattest"));
-            } else {
-                env.insert("TEEUP_GPU_MODE".into(), json!("none"));
-                env.insert("TEEUP_BUILTIN_MOCK_UPSTREAM".into(), json!("true"));
-            }
-        }
-        let vols = gw
-            .entry("volumes")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .expect("volumes must be array");
-        vols.push(json!("/sys/kernel/config/tsm/report:/tsm-report"));
-        if !enable_gpu {
-            gw.remove("deploy");
-            gw.remove("depends_on");
-        }
-    }
-
-    if !enable_gpu {
-        if let Some(services) = doc.get_mut("services").and_then(|v| v.as_object_mut()) {
-            services.remove("vllm");
-        }
-    }
-
-    let pretty = serde_json::to_string_pretty(&doc)?;
-    let gpu_bootstrap = if enable_gpu {
-        r#"if ! command -v nvidia-smi >/dev/null 2>&1; then
-  apt-get install -y --no-install-recommends ubuntu-drivers-common
-  apt-get install -y --no-install-recommends nvidia-driver-570-server-open || apt-get install -y --no-install-recommends nvidia-driver-550-server-open || true
-  modprobe nvidia || true
-  modprobe nvidia_uvm || true
-fi
-systemctl start nvidia-persistenced || true
-nvidia-smi conf-compute -srs 1 || true
-if ! command -v nvidia-ctk >/dev/null 2>&1; then
-  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-  curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list
-  apt-get update
-  apt-get install -y --no-install-recommends nvidia-container-toolkit
-  nvidia-ctk runtime configure --runtime=docker
-  systemctl restart docker
-fi
-"#
-    } else {
-        ""
-    };
-
-    Ok(format!(
-        r#"#!/usr/bin/env bash
-set -euxo pipefail
-export DEBIAN_FRONTEND=noninteractive
-
-modprobe tdx_guest || true
-mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
-
-mkdir -p /opt/teeup
-cat <<'TEEUP_COMPOSE_EOF' > /opt/teeup/docker-compose.yml
-{pretty}
-TEEUP_COMPOSE_EOF
-chmod 0600 /opt/teeup/docker-compose.yml
-
-if ! command -v docker >/dev/null 2>&1; then
-  apt-get update
-  apt-get install -y --no-install-recommends ca-certificates curl gnupg docker.io docker-compose-v2
-  systemctl enable --now docker
-fi
-{gpu_bootstrap}
-cd /opt/teeup
-docker compose up -d
-"#
-    ))
-}
-
-/// Renders a hardened cloud-init config for native Confidential VM providers (GCP / Azure).
-/// Uses JSON-encoded Compose payload so user-supplied values can never inject YAML structure.
-pub fn render_cvm_cloud_init(spec: &DeploySpec, native_tee_mode: &str) -> Result<String> {
-    render_cvm_cloud_init_with_options(spec, native_tee_mode, true)
-}
-
-/// Renders a hardened cloud-init config for native Confidential VM providers with explicit
-/// GPU toggle (`enable_gpu=false` enables cheap CPU-only Intel TDX smoke testing, e.g. GCP `c3-standard-4`).
-pub fn render_cvm_cloud_init_with_options(
+fn render_cvm_compose(
     spec: &DeploySpec,
     native_tee_mode: &str,
     enable_gpu: bool,
@@ -327,33 +250,84 @@ pub fn render_cvm_cloud_init_with_options(
         }
     }
 
-    let pretty = serde_json::to_string_pretty(&doc)?;
+    Ok(serde_json::to_string_pretty(&doc)?)
+}
+
+fn render_nvidia_bootstrap_sh() -> &'static str {
+    r#"if ! command -v nvidia-smi >/dev/null 2>&1 || ! command -v nvidia-ctk >/dev/null 2>&1; then
+  apt-get update
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg
+fi
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+  apt-get install -y --no-install-recommends ubuntu-drivers-common
+  apt-get install -y --no-install-recommends nvidia-driver-570-server-open || apt-get install -y --no-install-recommends nvidia-driver-550-server-open || true
+  modprobe nvidia || true
+  modprobe nvidia_uvm || true
+fi
+systemctl start nvidia-persistenced || true
+nvidia-smi conf-compute -srs 1 || true
+if ! command -v nvidia-ctk >/dev/null 2>&1; then
+  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --batch --yes --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+  curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+  apt-get update
+  apt-get install -y --no-install-recommends nvidia-container-toolkit
+  nvidia-ctk runtime configure --runtime=docker
+  systemctl restart docker
+fi
+"#
+}
+
+/// Renders a deterministic bash startup script for GCP Confidential VMs (`--metadata-from-file=startup-script=...`).
+/// Writes a JSON-encoded Docker Compose file via a single-quoted heredoc so no shell/YAML injection is possible.
+pub fn render_gcp_startup_script(spec: &DeploySpec, enable_gpu: bool) -> Result<String> {
+    let pretty = render_cvm_compose(spec, "linux-tdx", enable_gpu)?;
+    let gpu_bootstrap = if enable_gpu {
+        render_nvidia_bootstrap_sh()
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+systemctl disable --now ssh ssh.socket || true
+modprobe tdx_guest || true
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+
+mkdir -p /opt/teeup
+cat <<'TEEUP_COMPOSE_EOF' > /opt/teeup/docker-compose.yml
+{pretty}
+TEEUP_COMPOSE_EOF
+chmod 0600 /opt/teeup/docker-compose.yml
+
+if ! command -v docker >/dev/null 2>&1; then
+  apt-get update
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg docker.io docker-compose-v2
+  systemctl enable --now docker
+fi
+{gpu_bootstrap}
+cd /opt/teeup
+docker compose up -d
+"#
+    ))
+}
+
+/// Renders a hardened cloud-init preview config for native Confidential VM providers (e.g. Azure).
+/// Uses JSON-encoded Compose payload so user-supplied values can never inject YAML structure.
+pub fn render_cvm_cloud_init(spec: &DeploySpec, native_tee_mode: &str) -> Result<String> {
+    let pretty = render_cvm_compose(spec, native_tee_mode, true)?;
     let indented = pretty
         .lines()
         .map(|l| format!("      {l}"))
         .collect::<Vec<_>>()
         .join("\n");
-
-    let gpu_bootstrap = if enable_gpu {
-        r#"  - |
-    if ! command -v nvidia-smi >/dev/null 2>&1; then
-      apt-get install -y --no-install-recommends ubuntu-drivers-common
-      apt-get install -y --no-install-recommends nvidia-driver-570-server-open || apt-get install -y --no-install-recommends nvidia-driver-550-server-open || true
-      modprobe nvidia || true
-      modprobe nvidia_uvm || true
-    fi
-    if ! command -v nvidia-ctk >/dev/null 2>&1; then
-      curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-      curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list
-      apt-get update
-      apt-get install -y --no-install-recommends nvidia-container-toolkit
-      nvidia-ctk runtime configure --runtime=docker
-      systemctl restart docker
-    fi
-"#
-    } else {
-        ""
-    };
+    let gpu_indented = render_nvidia_bootstrap_sh()
+        .lines()
+        .map(|l| format!("    {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
 
     Ok(format!(
         r#"#cloud-config
@@ -364,6 +338,7 @@ write_files:
     content: |
 {indented}
 runcmd:
+  - systemctl disable --now ssh ssh.socket || true
   - mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
   - |
     export DEBIAN_FRONTEND=noninteractive
@@ -372,7 +347,7 @@ runcmd:
       apt-get install -y --no-install-recommends ca-certificates curl gnupg docker.io docker-compose-v2
       systemctl enable --now docker
     fi
-{gpu_bootstrap}  - systemctl disable --now ssh ssh.socket || true
+{gpu_indented}
   - cd /opt/teeup && docker compose up -d
 "#
     ))

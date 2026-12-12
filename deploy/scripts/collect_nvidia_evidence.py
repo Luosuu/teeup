@@ -28,8 +28,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--claims-version",
-        default=os.environ.get("TEEUP_NRAS_CLAIMS_VERSION", "3.0"),
-        help="NRAS EAT claims version (default: 3.0)",
+        default=os.environ.get("TEEUP_NRAS_CLAIMS_VERSION", "4.0"),
+        help="NRAS EAT claims version (default: 4.0)",
     )
     args = parser.parse_args()
 

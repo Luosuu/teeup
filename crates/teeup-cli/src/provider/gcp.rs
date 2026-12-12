@@ -8,6 +8,7 @@ use tokio::process::Command;
 use crate::{
     provider::{
         CloudProvider, DeploySpec, ProviderStatus, ProvisionedInstance, render_gcp_startup_script,
+        validate_cli_arg,
     },
     state::SessionRecord,
 };
@@ -33,10 +34,12 @@ impl CloudProvider for GcpProvider {
             .region_or_zone
             .clone()
             .unwrap_or_else(|| "us-central1-a".to_string());
+        validate_cli_arg("GCP zone", &zone)?;
         let machine_type = spec
             .gpu_type
             .clone()
             .unwrap_or_else(|| "a3-highgpu-1g".to_string());
+        validate_cli_arg("GCP machine_type", &machine_type)?;
         let enable_gpu = is_gcp_gpu_machine(&machine_type);
         let provisioning_model = resolve_gcp_provisioning_model(&machine_type);
         let boot_disk_size = if enable_gpu { "100GB" } else { "30GB" };
@@ -48,7 +51,8 @@ impl CloudProvider for GcpProvider {
         } else {
             ("ubuntu-2404-lts-amd64", "ubuntu-os-cloud")
         };
-        let instance_name = format!("teeup-{}", spec.name);
+        let instance_name = sanitize_gcp_instance_name(&spec.name);
+        validate_cli_arg("GCP instance_name", &instance_name)?;
 
         let startup_script_path = spec.workdir.join("startup-script.sh");
         fs::write(
@@ -69,11 +73,14 @@ impl CloudProvider for GcpProvider {
             "--confidential-compute-type=TDX".to_string(),
             "--maintenance-policy=TERMINATE".to_string(),
             format!("--boot-disk-size={boot_disk_size}"),
+            "--metadata=block-project-ssh-keys=true,enable-oslogin=false,serial-port-enable=false"
+                .to_string(),
             format!("--metadata-from-file={metadata_arg}"),
             format!("--tags={GCP_NETWORK_TAG}"),
             "--format=json".to_string(),
         ];
         if let Some(model) = &provisioning_model {
+            validate_cli_arg("GCP provisioning_model", model)?;
             create_args.push(format!("--provisioning-model={model}"));
         }
 
@@ -85,6 +92,9 @@ impl CloudProvider for GcpProvider {
             println!("[dry-run] Would run: gcloud {}", create_args.join(" "));
             "http://<gcp-external-ip>:9000".to_string()
         } else {
+            tracing::warn!(
+                "GCP stock Ubuntu startup-script runs after TDX boot and is not measured into MRTD/RTMR0-3; use a measured/dm-verity boot image (e.g. Confidential Space) to defend against malicious GCP project admins"
+            );
             ensure_gcp_firewall_rule().await?;
 
             let output = Command::new("gcloud")
@@ -103,11 +113,23 @@ impl CloudProvider for GcpProvider {
             }
 
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let external_ip = extract_gcp_external_ip(&stdout).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "GCP instance '{instance_name}' created, but no external natIP was found in `gcloud` JSON output"
-                )
-            })?;
+            let Some(external_ip) = extract_gcp_external_ip(&stdout) else {
+                // Best-effort cleanup so a created H100 VM is never leaked if natIP is missing.
+                let _ = Command::new("gcloud")
+                    .args([
+                        "compute",
+                        "instances",
+                        "delete",
+                        &instance_name,
+                        &format!("--zone={zone}"),
+                        "--quiet",
+                    ])
+                    .output()
+                    .await;
+                bail!(
+                    "GCP instance '{instance_name}' created without external natIP; deleted instance to prevent billing leak"
+                );
+            };
             format!("http://{external_ip}:9000")
         };
 
@@ -130,11 +152,13 @@ impl CloudProvider for GcpProvider {
     }
 
     async fn status(&self, session: &SessionRecord) -> Result<ProviderStatus> {
+        validate_cli_arg("GCP instance_id", &session.instance_id)?;
         let zone = session
             .metadata
             .get("zone")
             .map(String::as_str)
             .unwrap_or("us-central1-a");
+        validate_cli_arg("GCP zone", zone)?;
         let output = Command::new("gcloud")
             .args([
                 "compute",
@@ -159,11 +183,13 @@ impl CloudProvider for GcpProvider {
     }
 
     async fn down(&self, session: &SessionRecord) -> Result<()> {
+        validate_cli_arg("GCP instance_id", &session.instance_id)?;
         let zone = session
             .metadata
             .get("zone")
             .map(String::as_str)
             .unwrap_or("us-central1-a");
+        validate_cli_arg("GCP zone", zone)?;
         let output = Command::new("gcloud")
             .args([
                 "compute",
@@ -184,6 +210,39 @@ impl CloudProvider for GcpProvider {
         }
         Ok(())
     }
+}
+
+/// Sanitizes a session name into a valid RFC 1035 GCP Compute Engine instance name
+/// (`^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$`).
+pub fn sanitize_gcp_instance_name(session_name: &str) -> String {
+    let mut slug: String = session_name
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // Collapse runs of '-' and trim leading/trailing '-'.
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let trimmed = slug.trim_matches('-');
+    let mut full = if trimmed.is_empty() {
+        "teeup-enclave".to_string()
+    } else {
+        format!("teeup-{trimmed}")
+    };
+    if full.len() > 63 {
+        full.truncate(63);
+        while full.ends_with('-') {
+            full.pop();
+        }
+    }
+    full
 }
 
 /// Returns true for GCP GPU-attached machine types (e.g. `a3-highgpu-1g`, `a3-megagpu-8g`, `g2-*`),
@@ -294,5 +353,11 @@ mod tests {
     fn classifies_gcp_gpu_and_cpu_tdx_shapes() {
         assert!(is_gcp_gpu_machine("a3-highgpu-1g"));
         assert!(!is_gcp_gpu_machine("c3-standard-4"));
+    }
+
+    #[test]
+    fn sanitizes_gcp_instance_names_to_rfc1035() {
+        assert_eq!(sanitize_gcp_instance_name("My_GPU_Test"), "teeup-my-gpu-test");
+        assert!(sanitize_gcp_instance_name(&"A".repeat(80)).len() <= 63);
     }
 }

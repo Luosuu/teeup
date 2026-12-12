@@ -8,7 +8,7 @@ use tokio::process::Command;
 use crate::{
     provider::{
         CloudProvider, DeploySpec, ProviderStatus, ProvisionedInstance,
-        render_confidential_compose,
+        render_confidential_compose, validate_cli_arg,
     },
     state::SessionRecord,
 };
@@ -36,6 +36,13 @@ impl CloudProvider for PhalaProvider {
         fs::write(&compose_path, &manifest)?;
 
         let cvm_name = format!("teeup-{}", spec.name);
+        validate_cli_arg("Phala cvm_name", &cvm_name)?;
+        if let Some(t) = &spec.gpu_type {
+            validate_cli_arg("Phala instance_type", t)?;
+        }
+        if let Some(r) = &spec.region_or_zone {
+            validate_cli_arg("Phala region", r)?;
+        }
         let (instance_id, remote_gateway_url) = if spec.dry_run {
             println!("[dry-run] Wrote dstack compose file: {}", compose_path.display());
             let mut preview = format!(
@@ -87,6 +94,7 @@ impl CloudProvider for PhalaProvider {
 
             let stdout = String::from_utf8_lossy(&output.stdout);
             let (id, fallback_url) = parse_phala_deploy_output(&stdout, &cvm_name);
+            validate_cli_arg("Phala instance_id", &id)?;
             let resolved_url = fetch_phala_cvm_endpoint(&api_key, &id)
                 .await
                 .unwrap_or(fallback_url);
@@ -108,6 +116,7 @@ impl CloudProvider for PhalaProvider {
     }
 
     async fn status(&self, session: &SessionRecord) -> Result<ProviderStatus> {
+        validate_cli_arg("Phala instance_id", &session.instance_id)?;
         let mut cmd = Command::new("phala");
         if let Some(key) = resolve_phala_api_key() {
             apply_phala_auth_env(&mut cmd, &key);
@@ -135,6 +144,7 @@ impl CloudProvider for PhalaProvider {
     }
 
     async fn down(&self, session: &SessionRecord) -> Result<()> {
+        validate_cli_arg("Phala instance_id", &session.instance_id)?;
         let mut cmd = Command::new("phala");
         if let Some(key) = resolve_phala_api_key() {
             apply_phala_auth_env(&mut cmd, &key);

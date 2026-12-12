@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use bytes::{Buf, BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     crypto::StreamCipher,
@@ -21,17 +21,35 @@ pub const MAX_PADDING_BLOCK: usize = 64 * 1024;
 /// Inner HTTP request encrypted inside the HPKE request body.
 /// Hides endpoint path, prompt payload, sensitive headers, and requested padding granularity
 /// from any intermediary (MITM cannot strip padding via unauthenticated outer HTTP headers).
-#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InnerHttpRequest {
     pub method: String,
     pub path_and_query: String,
-    #[zeroize(skip)]
     pub headers: BTreeMap<String, String>,
     /// Base64-encoded raw request body bytes.
     pub body_b64: String,
     /// Authenticated chunk padding block size requested for encrypted response frames (0 = disabled).
     #[serde(default)]
     pub padding_block: usize,
+}
+
+impl Zeroize for InnerHttpRequest {
+    fn zeroize(&mut self) {
+        self.method.zeroize();
+        self.path_and_query.zeroize();
+        for (mut key, mut val) in std::mem::take(&mut self.headers) {
+            key.zeroize();
+            val.zeroize();
+        }
+        self.body_b64.zeroize();
+        self.padding_block.zeroize();
+    }
+}
+
+impl Drop for InnerHttpRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// First encrypted frame (`seq == 0`) returned by the enclave gateway describing upstream HTTP

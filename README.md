@@ -136,11 +136,11 @@ flowchart LR
 1. **Enclave Boot & Weight Measurement**: Inside the Confidential VM, `teeup-gateway` generates an ephemeral X25519 keypair in encrypted memory (never persisted, never sent to an external KMS) and optionally measures mounted read-only weights (`TEEUP_MODEL_DIR` / `TEEUP_DM_VERITY_ROOTHASH_FILE`).
 2. **Cryptographic Attestation Handshake**: Before forwarding any request, `teeup-proxy` sends a fresh 32-byte `client_nonce` to `/v1/attestation`. The enclave binds:
    ```text
-   report_data = SHA-512("teeup-v1:report-data" || enclave_pubkey || client_nonce || model_id || model_digest)
+   report_data = SHA-512("teeup-v1:attestation" || enclave_pubkey || u32_be(len(model_id)) || model_id || u32_be(len(model_digest)) || model_digest || client_nonce)
    gpu_nonce   = SHA-256("teeup-v1:gpu-nonce"   || report_data)
    ```
-   into the hardware Intel TDX Quote (`/var/run/dstack.sock`) and NVIDIA SPDM GPU evidence (`nvattest` → NRAS `/v4/attest/gpu`).
-3. **Fail-Closed Client Verification**: `teeup-proxy` verifies the Intel TDX DCAP certificate chain & TCB status (`UpToDate` by default), replays `RTMR3` SHA-384 event logs to verify the exact `compose-hash`, verifies the NVIDIA NRAS Claims v3.0 `ES384` JWT & per-GPU `submods` digests against official JWKS, and checks the canonical measurement and model digest against your pinned policy.
+   into the hardware Intel TDX Quote (`/var/run/dstack.sock` or Linux ConfigFS TSM `/sys/kernel/config/tsm/report`) and NVIDIA SPDM GPU evidence (`nvattest` → NRAS `/v4/attest/gpu`, Claims v4.0).
+3. **Fail-Closed Client Verification**: `teeup-proxy` verifies the Intel TDX DCAP certificate chain & TCB status (`UpToDate` by default), replays `RTMR3` SHA-384 event logs to verify the exact `compose-hash` (on `dstack`), verifies the NVIDIA NRAS Claims v4.0/v3.0 `ES384` JWT, OCSP status, and per-GPU `submods` digests against official JWKS, and checks the canonical measurement and model digest against your pinned policy.
 4. **Encrypted Streaming & Idle Watchdog**: Requests are sealed via HPKE (`X25519HkdfSha256` / `HkdfSha256` / `AesGcm256`) and derive a zero-RTT streaming key via HPKE `export()`. Response headers and SSE chunks stream back as authenticated, sequence-bound, block-padded AEAD frames terminated by an encrypted `EndOfStream` frame. When no requests are in flight for `--idle-timeout`, `teeup` automatically destroys the remote CVM.
 
 ---
@@ -149,7 +149,7 @@ flowchart LR
 
 | Provider (`--cloud`) | Confidential Stack | Billing Granularity | Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **`gcp`** | GCP Confidential VM (`a3-highgpu-1g`, Intel TDX + H100 CC) | **Per-second** (1-min min) | ✅ Ready | Native Linux ConfigFS TSM (`/sys/kernel/config/tsm/report`) + `gcloud`; ideal for ephemeral `--idle-timeout` |
+| **`gcp`** | GCP Confidential VM (`a3-highgpu-1g`, Intel TDX + H100 CC) | **Per-second** (1-min min) | ✅ Live-verified | Verified live on GCP `a3-highgpu-1g` (TDX + H100 CC NRAS v4.0 + vLLM); ideal for ephemeral `--idle-timeout` |
 | **`phala`** | Phala Cloud `dstack` (Intel TDX + NVIDIA CC) | CPU hourly / GPU 24h min | ✅ Live-verified | Verified live on Intel TDX (`dstack-0.6.7`); GPU TEE best for always-on nodes (`--idle-timeout 0`) |
 | **`local`** | Built-in mock TEE + HPKE | Free | ✅ Ready | Instant local dev & CI, supports `--local-upstream` (Ollama/vLLM) |
 | **`docker`** | Local Docker Compose + vLLM | Local hardware | ✅ Ready | Hardened compose stack with GPU passthrough |
@@ -160,7 +160,7 @@ flowchart LR
 Published automatically via [`.github/workflows/release-gateway.yml`](.github/workflows/release-gateway.yml) with Sigstore SLSA build provenance:
 
 - **`ghcr.io/luosuu/teeup-gateway:latest`** — Ubuntu 24.04 runtime bundling `teeup-gateway` (`linux-tdx` ConfigFS TSM + `dstack-tdx`) + NVIDIA's official signed `nvattest` & `libnvat` packages for GPU Confidential Computing.
-- **`ghcr.io/luosuu/teeup-gateway:distroless-latest`** — Minimal `distroless/cc-debian12:nonroot` image for CPU-only Intel TDX deployments.
+- **`ghcr.io/luosuu/teeup-gateway:distroless-latest`** — Minimal `distroless/cc-debian12:nonroot` image for CPU-only Intel TDX deployments (note: set `user: "0:0"` in Compose when mounting Linux ConfigFS TSM `/sys/kernel/config/tsm/report`, which is `root:root 0755`).
 
 ### Deploying on GCP Confidential VM (Per-Second Ephemeral H100 CC)
 
@@ -189,6 +189,8 @@ teeup up \
 ```
 
 > **Tip (Low-cost GCP Intel TDX smoke test):** Pass `--gpu-type c3-standard-4 --allow-no-gpu-attestation --insecure-allow-any-measurement` to verify live GCP Intel TDX ConfigFS TSM attestation for pennies before launching an `a3-highgpu-1g` H100 instance.
+>
+> **Security Note (GCP Stock Ubuntu Images):** `--cloud gcp` disables SSH (`ssh`/`ssh.socket`), project SSH keys, OS Login, and serial port access. However, on stock Ubuntu images the GCE `startup-script` is fetched after boot and is **not** measured into Intel TDX `MRTD`/`RTMR0–3`. To defend against a malicious GCP project administrator (not only the cloud hypervisor/network), deploy `teeup-gateway` inside a measured/dm-verity boot image (e.g., GCP Confidential Space or `dstack`).
 
 ### Deploying on Phala Cloud (`dstack`)
 
@@ -275,7 +277,7 @@ crates/
 ### Development & Testing
 
 ```bash
-# Run the full workspace unit & end-to-end test suite (29 tests)
+# Run the full workspace unit & end-to-end test suite (30 tests)
 cargo test --workspace
 
 # Build standalone gateway or proxy binaries

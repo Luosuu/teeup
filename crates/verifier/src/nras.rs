@@ -27,6 +27,8 @@ pub const DEFAULT_NVIDIA_NRAS_JWKS_URL: &str =
 pub const DEFAULT_NVIDIA_NRAS_ISSUER: &str = "https://nras.attestation.nvidia.com";
 
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600);
+const JWKS_REFETCH_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_DIAG_SUBMODS: usize = 16;
 const MAX_JWKS_BODY_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,8 +133,13 @@ impl NvidiaNrasVerifier {
             .unwrap_or(false);
         if !overall_ok {
             tracing::warn!(overall_claims = %overall_claims, "NVIDIA NRAS overall attestation result was not true");
+            let signed_keys = overall_claims.get("submods").and_then(|v| v.as_object());
             let mut diag_parts = Vec::new();
-            for (gpu_id, sub_jwt) in &submod_jwts {
+            for (gpu_id, sub_jwt) in submod_jwts
+                .iter()
+                .filter(|(k, _)| signed_keys.is_some_and(|m| m.contains_key(*k)))
+                .take(MAX_DIAG_SUBMODS)
+            {
                 if let Ok(sub_claims) = self.verify_single_jwt(sub_jwt, now).await {
                     tracing::warn!(gpu = %gpu_id, sub_claims = %sub_claims, "NVIDIA NRAS GPU submodule claims");
                     let mut failing = Vec::new();
@@ -315,9 +322,15 @@ impl NvidiaNrasVerifier {
         {
             let guard = self.cache.read().await;
             if let Some(cached) = guard.as_ref() {
-                if cached.fetched_at.elapsed() < JWKS_CACHE_TTL {
+                let age = cached.fetched_at.elapsed();
+                if age < JWKS_CACHE_TTL {
                     if let Some(key) = cached.keys_by_kid.get(kid) {
                         return Ok(*key);
+                    }
+                    if age < JWKS_REFETCH_COOLDOWN {
+                        return Err(VerifyError::GpuVerificationFailed(format!(
+                            "kid '{kid}' not found in cached NVIDIA JWKS (cooldown active)"
+                        )));
                     }
                 }
             }
@@ -669,12 +682,14 @@ fn validate_v3_cert_and_rim_claims(device_name: &str, claims: &Value) -> Result<
             )));
         }
 
-        if let Some(ocsp) = obj.get("x-nvidia-cert-ocsp-status").and_then(|v| v.as_str()) {
-            if ocsp != "good" {
-                return Err(VerifyError::GpuVerificationFailed(format!(
-                    "{device_name}: '{chain_field}.x-nvidia-cert-ocsp-status' must be 'good', got '{ocsp}'"
-                )));
-            }
+        let ocsp = obj
+            .get("x-nvidia-cert-ocsp-status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("missing");
+        if ocsp != "good" {
+            return Err(VerifyError::GpuVerificationFailed(format!(
+                "{device_name}: '{chain_field}.x-nvidia-cert-ocsp-status' must be 'good', got '{ocsp}'"
+            )));
         }
     }
 

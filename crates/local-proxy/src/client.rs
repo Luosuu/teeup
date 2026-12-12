@@ -16,7 +16,7 @@ use teeup_protocol::{
     attestation::AttestationBundle,
     crypto::seal_request,
     framing::{DecodedFrame, InnerHttpRequest, InnerResponseHead, StreamFrameDecoder},
-    is_loopback_url, now_unix_secs,
+    is_loopback_url,
 };
 use teeup_verifier::{
     AttestationVerifier, ProductionHardwareVerifier, VerificationPolicy, VerifiedEnclave,
@@ -25,7 +25,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use zeroize::Zeroizing;
 
-const ATTESTATION_TIMEOUT: Duration = Duration::from_secs(20);
+const ATTESTATION_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_ATTESTATION_BODY_BYTES: usize = 1024 * 1024;
 
 pub struct AttestedClientConfig {
@@ -45,7 +45,7 @@ pub struct AttestedClient {
     remote_gateway_url: String,
     verifier: AttestationVerifier<ProductionHardwareVerifier>,
     http_client: reqwest::Client,
-    pinned: RwLock<Option<VerifiedEnclave>>,
+    pinned: RwLock<Option<(VerifiedEnclave, Instant)>>,
     reverify_lock: Mutex<()>,
     padding_block: usize,
     reverify_interval_secs: u64,
@@ -124,7 +124,7 @@ impl AttestedClient {
     }
 
     pub async fn current_enclave(&self) -> Option<VerifiedEnclave> {
-        self.pinned.read().await.clone()
+        self.pinned.read().await.as_ref().map(|(e, _)| e.clone())
     }
 
     /// Performs fresh remote attestation handshake and pins the verified enclave public key.
@@ -133,7 +133,7 @@ impl AttestedClient {
         let _guard = self.reverify_lock.lock().await;
         match self.verify_and_pin_locked().await {
             Ok(verified) => {
-                *self.pinned.write().await = Some(verified.clone());
+                *self.pinned.write().await = Some((verified.clone(), Instant::now()));
                 Ok(verified)
             }
             Err(err) => {
@@ -195,25 +195,24 @@ impl AttestedClient {
     }
 
     async fn get_valid_enclave(&self) -> Result<VerifiedEnclave> {
-        if let Some(enclave) = self.pinned.read().await.clone() {
-            if now_unix_secs().saturating_sub(enclave.verified_at_unix) < self.reverify_interval_secs
-            {
-                return Ok(enclave);
+        let max_age = Duration::from_secs(self.reverify_interval_secs);
+        if let Some((enclave, pinned_at)) = self.pinned.read().await.as_ref() {
+            if pinned_at.elapsed() < max_age {
+                return Ok(enclave.clone());
             }
         }
 
         // Serialize concurrent re-attestations (prevent thundering herd).
         let _guard = self.reverify_lock.lock().await;
-        if let Some(enclave) = self.pinned.read().await.clone() {
-            if now_unix_secs().saturating_sub(enclave.verified_at_unix) < self.reverify_interval_secs
-            {
-                return Ok(enclave);
+        if let Some((enclave, pinned_at)) = self.pinned.read().await.as_ref() {
+            if pinned_at.elapsed() < max_age {
+                return Ok(enclave.clone());
             }
         }
 
         match self.verify_and_pin_locked().await {
             Ok(verified) => {
-                *self.pinned.write().await = Some(verified.clone());
+                *self.pinned.write().await = Some((verified.clone(), Instant::now()));
                 Ok(verified)
             }
             Err(err) => {

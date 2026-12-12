@@ -17,7 +17,7 @@ use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
-use rand::rngs::OsRng;
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use teeup_protocol::{
     PROTOCOL_VERSION,
@@ -30,9 +30,9 @@ use tokio::net::UnixStream;
 
 use crate::gpu_attestation::GpuEvidenceCollector;
 
-const DSTACK_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const DSTACK_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DSTACK_RESPONSE_BYTES: usize = 1024 * 1024;
-const TSM_REPORT_TIMEOUT: Duration = Duration::from_secs(15);
+const TSM_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TSM_QUOTE_BYTES: usize = 1024 * 1024;
 
 /// Default Linux kernel ConfigFS TSM report directory (Linux >= 6.7, GCP Confidential VM TDX, bare-metal TDX).
@@ -306,7 +306,11 @@ fn read_linux_tsm_tdx_quote(tsm_root: &Path, report_data: &[u8; 64]) -> Result<V
     }
 
     let seq = TSM_REPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let report_dir = tsm_root.join(format!("teeup-{}-{seq}", std::process::id()));
+    let rand_suffix = OsRng.next_u64();
+    let report_dir = tsm_root.join(format!(
+        "teeup-{}-{seq}-{rand_suffix:016x}",
+        std::process::id()
+    ));
     std::fs::create_dir(&report_dir).with_context(|| {
         format!(
             "failed to create ConfigFS TSM report item '{}' (need write permission on {})",
