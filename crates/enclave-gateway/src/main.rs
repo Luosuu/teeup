@@ -95,6 +95,10 @@ struct Args {
     #[arg(long, env = "TEEUP_NRAS_URL", default_value = DEFAULT_NRAS_ATTEST_GPU_URL)]
     nras_url: String,
 
+    /// NVIDIA NRAS claims schema version (`4.0` required for modern Hopper/Blackwell drivers).
+    #[arg(long, env = "TEEUP_NRAS_CLAIMS_VERSION", default_value = "4.0")]
+    nras_claims_version: String,
+
     /// Optional NVIDIA NGC service key for NRAS API requests.
     #[arg(long, env = "TEEUP_NVIDIA_SERVICE_KEY")]
     nvidia_service_key: Option<String>,
@@ -215,7 +219,7 @@ fn build_gpu_collector(args: &Args) -> Result<Arc<dyn GpuEvidenceCollector>> {
             Ok(Arc::new(NvattestCollector::new(
                 args.nvattest_bin.clone(),
                 args.nras_url.clone(),
-                "3.0".to_string(),
+                args.nras_claims_version.clone(),
                 args.nvidia_service_key.clone(),
                 args.gpu_arch.clone(),
             )?))
