@@ -1,6 +1,8 @@
 <div align="center">
 
-# teeup
+<p>
+  <img src="assets/logo-banner.png" alt="teeup" width="460" />
+</p>
 
 **Ephemeral, zero-trust confidential LLM inference — hardware-attested, end-to-end encrypted, drop-in OpenAI compatible.**
 
