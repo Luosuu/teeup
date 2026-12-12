@@ -130,9 +130,50 @@ impl NvidiaNrasVerifier {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if !overall_ok {
-            return Err(VerifyError::GpuVerificationFailed(
-                "x-nvidia-overall-att-result is not true".to_string(),
-            ));
+            tracing::warn!(overall_claims = %overall_claims, "NVIDIA NRAS overall attestation result was not true");
+            let mut diag_parts = Vec::new();
+            for (gpu_id, sub_jwt) in &submod_jwts {
+                if let Ok(sub_claims) = self.verify_single_jwt(sub_jwt, now).await {
+                    tracing::warn!(gpu = %gpu_id, sub_claims = %sub_claims, "NVIDIA NRAS GPU submodule claims");
+                    let mut failing = Vec::new();
+                    if let Some(obj) = sub_claims.as_object() {
+                        for (k, v) in obj {
+                            let is_interesting = match v {
+                                Value::Bool(false) => true,
+                                Value::String(s)
+                                    if k == "measres"
+                                        || k == "dbgstat"
+                                        || k.contains("driver-version")
+                                        || k.contains("vbios-version")
+                                        || k.contains("warning") =>
+                                {
+                                    true
+                                }
+                                Value::Object(m) if k.contains("cert-chain") => {
+                                    m.get("x-nvidia-cert-status").and_then(|s| s.as_str())
+                                        != Some("valid")
+                                        || m.get("x-nvidia-cert-ocsp-status")
+                                            .and_then(|s| s.as_str())
+                                            != Some("good")
+                                }
+                                _ => false,
+                            };
+                            if is_interesting {
+                                failing.push(format!("{k}={v}"));
+                            }
+                        }
+                    }
+                    diag_parts.push(format!("{gpu_id}({})", failing.join(", ")));
+                }
+            }
+            let detail = if diag_parts.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", diag_parts.join("; "))
+            };
+            return Err(VerifyError::GpuVerificationFailed(format!(
+                "x-nvidia-overall-att-result is not true{detail}"
+            )));
         }
 
         // 2. Enforce exact cryptographic binding between signed overall["submods"] and detached JWTs

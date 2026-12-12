@@ -159,7 +159,7 @@ pub fn render_confidential_compose(spec: &DeploySpec, dstack_tdx: bool) -> Resul
                     "devices": [{
                         "driver": "nvidia",
                         "count": "all",
-                        "capabilities": ["utility"]
+                        "capabilities": ["gpu"]
                     }]
                 }
             }
@@ -186,6 +186,94 @@ pub fn render_confidential_compose(spec: &DeploySpec, dstack_tdx: bool) -> Resul
     Ok(serde_json::to_string_pretty(&doc)?)
 }
 
+/// Renders a deterministic bash startup script for GCP Confidential VMs (`--metadata-from-file=startup-script=...`).
+/// Writes a JSON-encoded Docker Compose file via a single-quoted heredoc so no shell/YAML injection is possible.
+pub fn render_gcp_startup_script(spec: &DeploySpec, enable_gpu: bool) -> Result<String> {
+    reject_control_chars("model_id", &spec.model_id)?;
+    let compose_json = render_confidential_compose(spec, false)?;
+    let mut doc: Value = serde_json::from_str(&compose_json)?;
+
+    if let Some(gw) = doc
+        .pointer_mut("/services/teeup-gateway")
+        .and_then(|v| v.as_object_mut())
+    {
+        if let Some(env) = gw.get_mut("environment").and_then(|v| v.as_object_mut()) {
+            env.insert("TEEUP_TEE_MODE".into(), json!("linux-tdx"));
+            env.insert("TEEUP_TSM_REPORT_DIR".into(), json!("/tsm-report"));
+            if enable_gpu {
+                env.insert("TEEUP_GPU_MODE".into(), json!("nvattest"));
+            } else {
+                env.insert("TEEUP_GPU_MODE".into(), json!("none"));
+                env.insert("TEEUP_BUILTIN_MOCK_UPSTREAM".into(), json!("true"));
+            }
+        }
+        let vols = gw
+            .entry("volumes")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("volumes must be array");
+        vols.push(json!("/sys/kernel/config/tsm/report:/tsm-report"));
+        if !enable_gpu {
+            gw.remove("deploy");
+            gw.remove("depends_on");
+        }
+    }
+
+    if !enable_gpu {
+        if let Some(services) = doc.get_mut("services").and_then(|v| v.as_object_mut()) {
+            services.remove("vllm");
+        }
+    }
+
+    let pretty = serde_json::to_string_pretty(&doc)?;
+    let gpu_bootstrap = if enable_gpu {
+        r#"if ! command -v nvidia-smi >/dev/null 2>&1; then
+  apt-get install -y --no-install-recommends ubuntu-drivers-common
+  apt-get install -y --no-install-recommends nvidia-driver-570-server-open || apt-get install -y --no-install-recommends nvidia-driver-550-server-open || true
+  modprobe nvidia || true
+  modprobe nvidia_uvm || true
+fi
+systemctl start nvidia-persistenced || true
+nvidia-smi conf-compute -srs 1 || true
+if ! command -v nvidia-ctk >/dev/null 2>&1; then
+  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+  curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+  apt-get update
+  apt-get install -y --no-install-recommends nvidia-container-toolkit
+  nvidia-ctk runtime configure --runtime=docker
+  systemctl restart docker
+fi
+"#
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        r#"#!/usr/bin/env bash
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+modprobe tdx_guest || true
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+
+mkdir -p /opt/teeup
+cat <<'TEEUP_COMPOSE_EOF' > /opt/teeup/docker-compose.yml
+{pretty}
+TEEUP_COMPOSE_EOF
+chmod 0600 /opt/teeup/docker-compose.yml
+
+if ! command -v docker >/dev/null 2>&1; then
+  apt-get update
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg docker.io docker-compose-v2
+  systemctl enable --now docker
+fi
+{gpu_bootstrap}
+cd /opt/teeup
+docker compose up -d
+"#
+    ))
+}
+
 /// Renders a hardened cloud-init config for native Confidential VM providers (GCP / Azure).
 /// Uses JSON-encoded Compose payload so user-supplied values can never inject YAML structure.
 pub fn render_cvm_cloud_init(spec: &DeploySpec, native_tee_mode: &str) -> Result<String> {
@@ -210,10 +298,7 @@ pub fn render_cvm_cloud_init_with_options(
         if let Some(env) = gw.get_mut("environment").and_then(|v| v.as_object_mut()) {
             env.insert("TEEUP_TEE_MODE".into(), json!(native_tee_mode));
             if native_tee_mode == "linux-tdx" {
-                env.insert(
-                    "TEEUP_TSM_REPORT_DIR".into(),
-                    json!("/sys/kernel/config/tsm/report"),
-                );
+                env.insert("TEEUP_TSM_REPORT_DIR".into(), json!("/tsm-report"));
             }
             if enable_gpu {
                 env.insert("TEEUP_GPU_MODE".into(), json!("nvattest"));
@@ -228,9 +313,7 @@ pub fn render_cvm_cloud_init_with_options(
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .expect("volumes must be array");
-            vols.push(json!(
-                "/sys/kernel/config/tsm/report:/sys/kernel/config/tsm/report"
-            ));
+            vols.push(json!("/sys/kernel/config/tsm/report:/tsm-report"));
         }
         if !enable_gpu {
             gw.remove("deploy");

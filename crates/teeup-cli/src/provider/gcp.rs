@@ -7,8 +7,7 @@ use tokio::process::Command;
 
 use crate::{
     provider::{
-        CloudProvider, DeploySpec, ProviderStatus, ProvisionedInstance,
-        render_cvm_cloud_init_with_options,
+        CloudProvider, DeploySpec, ProviderStatus, ProvisionedInstance, render_gcp_startup_script,
     },
     state::SessionRecord,
 };
@@ -41,15 +40,23 @@ impl CloudProvider for GcpProvider {
         let enable_gpu = is_gcp_gpu_machine(&machine_type);
         let provisioning_model = resolve_gcp_provisioning_model(&machine_type);
         let boot_disk_size = if enable_gpu { "100GB" } else { "30GB" };
+        let (image_family, image_project) = if enable_gpu {
+            (
+                "ubuntu-accelerator-2404-amd64-with-nvidia-580",
+                "ubuntu-os-accelerator-images",
+            )
+        } else {
+            ("ubuntu-2404-lts-amd64", "ubuntu-os-cloud")
+        };
         let instance_name = format!("teeup-{}", spec.name);
 
-        let cloud_init_path = spec.workdir.join("cloud-init.yaml");
+        let startup_script_path = spec.workdir.join("startup-script.sh");
         fs::write(
-            &cloud_init_path,
-            render_cvm_cloud_init_with_options(spec, "linux-tdx", enable_gpu)?,
+            &startup_script_path,
+            render_gcp_startup_script(spec, enable_gpu)?,
         )?;
 
-        let metadata_arg = format!("user-data={}", cloud_init_path.display());
+        let metadata_arg = format!("startup-script={}", startup_script_path.display());
         let mut create_args = vec![
             "compute".to_string(),
             "instances".to_string(),
@@ -57,8 +64,8 @@ impl CloudProvider for GcpProvider {
             instance_name.clone(),
             format!("--zone={zone}"),
             format!("--machine-type={machine_type}"),
-            "--image-family=ubuntu-2404-lts-amd64".to_string(),
-            "--image-project=ubuntu-os-cloud".to_string(),
+            format!("--image-family={image_family}"),
+            format!("--image-project={image_project}"),
             "--confidential-compute-type=TDX".to_string(),
             "--maintenance-policy=TERMINATE".to_string(),
             format!("--boot-disk-size={boot_disk_size}"),
@@ -71,7 +78,10 @@ impl CloudProvider for GcpProvider {
         }
 
         let remote_gateway_url = if spec.dry_run {
-            println!("[dry-run] Wrote GCP cloud-init: {}", cloud_init_path.display());
+            println!(
+                "[dry-run] Wrote GCP startup script: {}",
+                startup_script_path.display()
+            );
             println!("[dry-run] Would run: gcloud {}", create_args.join(" "));
             "http://<gcp-external-ip>:9000".to_string()
         } else {
@@ -112,8 +122,8 @@ impl CloudProvider for GcpProvider {
                 ("zone".to_string(), zone),
                 ("machine_type".to_string(), machine_type),
                 (
-                    "cloud_init_path".to_string(),
-                    cloud_init_path.display().to_string(),
+                    "startup_script_path".to_string(),
+                    startup_script_path.display().to_string(),
                 ),
             ]),
         })

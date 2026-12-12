@@ -179,6 +179,7 @@ async fn cloud_providers_render_safe_manifests_and_gate_unfinished_live_backends
         let manifest_path = match cloud {
             "docker" => workdir.join("docker-compose.yml"),
             "phala" => workdir.join("docker-compose.dstack.yml"),
+            "gcp" => workdir.join("startup-script.sh"),
             _ => workdir.join("cloud-init.yaml"),
         };
         let content = fs::read_to_string(&manifest_path).unwrap();
