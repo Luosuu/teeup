@@ -50,11 +50,30 @@ pub struct ProviderStatus {
     pub detail: Option<String>,
 }
 
+/// Save the identity as soon as a provider can recover the resource.
+pub type Checkpoint<'a> = dyn Fn(&ProvisionedInstance) -> Result<()> + Sync + 'a;
+
+/// Keep terminal Ctrl-C from killing a provider halfway through creation
+/// or teardown. The launcher waits for the result and reconciles ownership.
+fn provider_command(program: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
 /// Cloud-neutral interface for provisioning, inspecting, and tearing down confidential GPU instances.
 #[async_trait]
 pub trait CloudProvider: Send + Sync {
     fn name(&self) -> &'static str;
-    async fn up(&self, spec: &DeploySpec) -> Result<ProvisionedInstance>;
+    async fn up(&self, spec: &DeploySpec) -> Result<ProvisionedInstance> {
+        self.provision(spec, &|_| Ok(())).await
+    }
+    async fn provision(
+        &self,
+        spec: &DeploySpec,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<ProvisionedInstance>;
     async fn status(&self, session: &SessionRecord) -> Result<ProviderStatus>;
     async fn down(&self, session: &SessionRecord) -> Result<()>;
 }
@@ -118,6 +137,13 @@ pub fn render_confidential_compose(spec: &DeploySpec, dstack_tdx: bool) -> Resul
     gw_env.insert("TEEUP_TEE_MODE".into(), json!(tee_mode));
     gw_env.insert("TEEUP_GPU_MODE".into(), json!(gpu_mode));
     gw_env.insert("TEEUP_MODEL_ID".into(), json!(spec.model_id));
+    if std::env::var_os("TEEUP_READ_TIMEOUT_SECS").is_some() {
+        let timeout = teeup_protocol::inference_read_timeout().map_err(anyhow::Error::msg)?;
+        gw_env.insert(
+            "TEEUP_READ_TIMEOUT_SECS".into(),
+            json!(timeout.as_secs().to_string()),
+        );
+    }
 
     let vllm_model_arg = if let Some(host_model_dir) = &spec.model_dir {
         let host_path = host_model_dir.display().to_string();
@@ -145,6 +171,7 @@ pub fn render_confidential_compose(spec: &DeploySpec, dstack_tdx: bool) -> Resul
         "ipc": "host",
         "command": [
             "--model", vllm_model_arg,
+            "--served-model-name", spec.model_id,
             "--host", "0.0.0.0",
             "--port", "8000",
             "--no-enable-prefix-caching",

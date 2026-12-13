@@ -97,6 +97,10 @@ async fn e2e_local_provider_with_measured_model_dir_and_idle_auto_shutdown() {
     );
     let verified = client.verify_and_pin().await.unwrap();
     assert!(verified.gpu_verified);
+    client.probe_model(&session.model_id).await.unwrap();
+    let error = client.probe_model("unavailable/model").await.unwrap_err();
+    assert!(error.to_string().contains("missing from /v1/models"));
+    assert_eq!(client.in_flight_requests(), 0);
 
     // Monotonic Idle Watchdog MUST trigger after 1s of inactivity
     tokio::time::timeout(
@@ -242,4 +246,43 @@ async fn cloud_providers_render_safe_manifests_and_gate_unfinished_live_backends
     assert!(render_confidential_compose(&bad_spec, true).is_err());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn session_reservation_and_partial_recovery() {
+    let root = temp_dir("recovery");
+    let store = SessionStore::new(root.clone()).unwrap();
+    let second = SessionStore::new(root.clone()).unwrap();
+    let lock = store.try_lock("active").unwrap().unwrap();
+    assert!(second.try_lock("active").unwrap().is_none());
+    assert!(second.try_lock("other").unwrap().is_some());
+    drop(lock);
+    assert!(second.try_lock("active").unwrap().is_some());
+    assert_ne!(store.stop_path("active", 1).unwrap(), store.stop_path("active", 2).unwrap());
+
+    let mut rec = SessionRecord {
+        name: "active".into(),
+        cloud: "local".into(),
+        instance_id: "first".into(),
+        model_id: "model".into(),
+        model_digest: None,
+        remote_gateway_url: String::new(),
+        local_proxy_addr: String::new(),
+        idle_timeout_secs: 1,
+        created_at_unix: 1,
+        metadata: Default::default(),
+    };
+    store.save(&rec).unwrap();
+    rec.instance_id = "second".into();
+    store.save(&rec).unwrap();
+    fs::write(root.join("sessions/corrupt.json"), "{").unwrap();
+    fs::write(root.join("sessions/partial.tmp"), "{").unwrap();
+    let mut errors = Vec::new();
+    let records = second.list_with_errors(&mut errors).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].instance_id, "second");
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("corrupt.json"));
+    assert!(second.list().is_err());
+    fs::remove_dir_all(root).unwrap();
 }

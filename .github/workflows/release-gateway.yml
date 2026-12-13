@@ -1,6 +1,7 @@
 name: Build & Publish teeup-gateway Images
 
 on:
+  pull_request:
   push:
     branches: ["main"]
     tags: ["v*"]
@@ -8,15 +9,29 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
-  attestations: write
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --bin teeup
+      - run: python3 crates/teeup-cli/tests/process.py target/debug/teeup
+
   build-and-push:
+    needs: test
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

@@ -15,6 +15,16 @@ pub const PROTOCOL_VERSION: &str = "teeup-v1";
 pub const HEADER_PROTOCOL: &str = "x-teeup-protocol";
 pub const HEADER_ENCAPPED_KEY: &str = "x-teeup-enc";
 
+/// Maximum time without a read on either inference hop. Active streams can run longer.
+pub fn inference_read_timeout() -> Result<std::time::Duration, &'static str> {
+    let secs = std::env::var("TEEUP_READ_TIMEOUT_SECS").unwrap_or_else(|_| "300".into());
+    secs.parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)
+        .map(|n| std::time::Duration::from_secs(n.into()))
+        .ok_or("TEEUP_READ_TIMEOUT_SECS must be a positive integer")
+}
+
 /// Returns current Unix epoch timestamp in seconds.
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()

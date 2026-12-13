@@ -70,7 +70,9 @@ impl Drop for InFlightGuard {
 
 impl AttestedClient {
     pub fn new(config: AttestedClientConfig) -> Result<Self> {
-        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+        let mut builder = reqwest::Client::builder()
+            .read_timeout(teeup_protocol::inference_read_timeout().map_err(anyhow::Error::msg)?)
+            .connect_timeout(Duration::from_secs(10));
         if is_loopback_url(&config.remote_gateway_url) {
             builder = builder.no_proxy();
         }
@@ -222,6 +224,39 @@ impl AttestedClient {
         }
     }
 
+    /// Query the configured engine through the attested channel. Monitoring must
+    /// never reset the user activity clock or prevent idle shutdown.
+    pub async fn probe_model(self: &Arc<Self>, model: &str) -> Result<()> {
+        let req = InnerHttpRequest {
+            method: "GET".into(),
+            path_and_query: "/v1/models".into(),
+            headers: Default::default(),
+            body_b64: String::new(),
+            padding_block: self.padding_block,
+        };
+        let (head, mut stream) = self.forward(&req, None).await?;
+        if head.status != 200 {
+            bail!("model discovery returned HTTP {}", head.status);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if body.len() + chunk.len() > 1024 * 1024 {
+                bail!("model list exceeds 1 MiB");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let list: serde_json::Value = serde_json::from_slice(&body)?;
+        if !list["data"].as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry["id"].as_str() == Some(model))
+        }) {
+            bail!("model '{model}' is missing from /v1/models");
+        }
+        Ok(())
+    }
+
     /// Encrypts `inner_req` using the verified enclave's X25519 key via HPKE, sends it over
     /// `/v1/encrypted`, and streams back the decrypted HTTP response head + body stream.
     pub async fn forward_encrypted(
@@ -236,6 +271,17 @@ impl AttestedClient {
             started_at: self.started_at,
         };
 
+        self.forward(inner_req, Some(guard)).await
+    }
+
+    async fn forward(
+        self: &Arc<Self>,
+        inner_req: &InnerHttpRequest,
+        guard: Option<InFlightGuard>,
+    ) -> Result<(
+        InnerResponseHead,
+        ReceiverStream<Result<Bytes, std::io::Error>>,
+    )> {
         let mut req_to_seal = inner_req.clone();
         if req_to_seal.padding_block == 0 && self.padding_block > 0 {
             req_to_seal.padding_block = self.padding_block;
@@ -283,15 +329,8 @@ impl AttestedClient {
             let (response_head, trailing_frames, finished_early) =
                 read_authenticated_head(&mut byte_stream, &mut decoder).await?;
 
-            let stream = spawn_response_pump(
-                byte_stream,
-                decoder,
-                trailing_frames,
-                finished_early,
-                guard,
-                Arc::clone(&self.last_activity_ms),
-                self.started_at,
-            );
+            let stream =
+                spawn_response_pump(byte_stream, decoder, trailing_frames, finished_early, guard);
             return Ok((response_head, stream));
         }
 
@@ -357,9 +396,7 @@ fn spawn_response_pump<S>(
     mut decoder: StreamFrameDecoder,
     initial_chunks: Vec<Bytes>,
     finished_early: bool,
-    guard: InFlightGuard,
-    last_activity_ms: Arc<AtomicU64>,
-    started_at: Instant,
+    guard: Option<InFlightGuard>,
 ) -> ReceiverStream<Result<Bytes, std::io::Error>>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
@@ -368,21 +405,17 @@ where
 
     tokio::spawn(async move {
         let _in_flight_guard = guard;
-        let touch = || {
-            let ms = started_at.elapsed().as_millis() as u64;
-            last_activity_ms.store(ms, Ordering::Release);
-        };
-
         for chunk in initial_chunks {
-            touch();
             if tx.send(Ok(chunk)).await.is_err() {
                 return;
             }
         }
 
         if !finished_early {
-            while let Some(item) = byte_stream.next().await {
-                touch();
+            while let Some(item) = tokio::select! {
+                _ = tx.closed() => return,
+                item = byte_stream.next() => item,
+            } {
                 match item {
                     Ok(raw_bytes) => match decoder.push_bytes(&raw_bytes) {
                         Ok(frames) => {

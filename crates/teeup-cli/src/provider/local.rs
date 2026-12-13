@@ -37,7 +37,11 @@ impl CloudProvider for LocalProvider {
         "local"
     }
 
-    async fn up(&self, spec: &DeploySpec) -> Result<ProvisionedInstance> {
+    async fn provision(
+        &self,
+        spec: &DeploySpec,
+        _checkpoint: &super::Checkpoint<'_>,
+    ) -> Result<ProvisionedInstance> {
         let mut shutdowns = Vec::new();
 
         let upstream_base_url = if let Some(upstream) = &spec.local_upstream {
@@ -63,11 +67,7 @@ impl CloudProvider for LocalProvider {
             .as_deref()
             .unwrap_or("sha256:local-dev-weights");
         let model_dir = spec.model_dir.clone();
-        let expected_digest = if model_dir.is_some() {
-            spec.model_digest.clone()
-        } else {
-            None
-        };
+        let expected_digest = spec.model_digest.clone();
         let declared_owned = declared.to_string();
         let resolved_digest = tokio::task::spawn_blocking(move || {
             resolve_and_verify_model_digest(
@@ -122,7 +122,18 @@ impl CloudProvider for LocalProvider {
             expected_mock_signer_b64: Some(signer_pubkey),
             expected_measurement: Some(measurement),
             resolved_model_digest: Some(resolved_digest),
-            metadata: BTreeMap::from([("pid".to_string(), std::process::id().to_string())]),
+            metadata: BTreeMap::from([
+                ("pid".into(), std::process::id().to_string()),
+                (
+                    "engine".into(),
+                    if spec.local_upstream.is_some() {
+                        "external local upstream"
+                    } else {
+                        "built-in mock echo"
+                    }
+                    .into(),
+                ),
+            ]),
         })
     }
 

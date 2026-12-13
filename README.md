@@ -1,294 +1,63 @@
-<div align="center">
-
-<p>
-  <img src="assets/logo-banner.png" alt="teeup" width="460" />
+<p align="center">
+  <img src="assets/logo-banner.png" alt="teeup" width="100%" />
 </p>
 
-**Ephemeral, zero-trust confidential LLM inference — hardware-attested, end-to-end encrypted, drop-in OpenAI compatible.**
-
-[![Build & Publish Images](https://github.com/Luosuu/teeup/actions/workflows/release-gateway.yml/badge.svg)](https://github.com/Luosuu/teeup/actions/workflows/release-gateway.yml)
-[![Container Image](https://img.shields.io/badge/ghcr.io-teeup--gateway-blue?logo=docker)](https://github.com/Luosuu/teeup/pkgs/container/teeup-gateway)
-[![Rust](https://img.shields.io/badge/rust-2024%20edition-orange?logo=rust)](https://www.rust-lang.org/)
-[![Protocol](https://img.shields.io/badge/protocol-teeup--v1-brightgreen)](#how-it-works)
-[![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](Cargo.toml)
-
-<p>
-  <a href="#quickstart">Quickstart</a> •
-  <a href="#how-it-works">How It Works</a> •
-  <a href="#cloud-providers">Cloud Providers</a> •
-  <a href="#security-model">Security Model</a> •
-  <a href="#cli-reference">CLI Reference</a> •
-  <a href="#architecture--crates">Architecture</a>
+<p align="center">
+  <strong>Run private LLMs on cloud GPUs with your OpenAI client.</strong>
 </p>
 
-</div>
+<p align="center">
+  <a href="https://github.com/Luosuu/teeup/actions/workflows/release-gateway.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/Luosuu/teeup/release-gateway.yml?branch=main&amp;label=build&amp;logo=githubactions&amp;logoColor=white&amp;labelColor=192334&amp;color=0b9178" /></a>
+  <a href="https://github.com/Luosuu/teeup/pkgs/container/teeup-gateway"><img alt="Gateway image on GHCR" src="https://img.shields.io/badge/ghcr.io-teeup--gateway-087f99?logo=docker&amp;logoColor=white&amp;labelColor=192334" /></a>
+  <a href="docs/development.md"><img alt="Rust 2024 edition" src="https://img.shields.io/badge/Rust-2024-b5532e?logo=rust&amp;labelColor=192334" /></a>
+  <a href="Cargo.toml"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache_2.0-5963b2?labelColor=192334" /></a>
+</p>
 
----
-
-**teeup** is an open, cloud-neutral launcher, local proxy, and cryptographic protocol (`teeup-v1`) for running private LLMs inside hardware Trusted Execution Environments (TEEs).
-
-With a single command, `teeup` provisions an ephemeral confidential enclave, cryptographically verifies both the **CPU TEE (Intel TDX)** and **GPU Confidential Computing (NVIDIA CC)** hardware along with **measured model weights**, exposes a standard `http://127.0.0.1:8080/v1` OpenAI-compatible API locally, encrypts every prompt and streamed token end-to-end (**HPKE RFC 9180 + framed AES-256-GCM**), and automatically tears down the remote instance when idle.
-
-The cloud provider, hypervisor, load balancer, and reverse proxy **never see plaintext prompts, responses, or ephemeral decryption keys**.
-
-## Why teeup?
-
-| Capability | Standard Cloud API | Managed Confidential AI | Raw TEE VM | **teeup** |
-| :--- | :---: | :---: | :---: | :---: |
-| Prompts & tokens hidden from cloud / proxy | ❌ | ⚠️ Provider-locked | 🔧 DIY | ✅ **HPKE + streaming AEAD** |
-| Local fail-closed CPU + GPU attestation | ❌ | ⚠️ Proprietary client | 🔧 DIY | ✅ **Intel TDX + NVIDIA NRAS** |
-| Measured model weight integrity in quote | ❌ | ❌ | 🔧 DIY | ✅ **SHA-256 / `dm-verity`** |
-| Drop-in OpenAI API (`127.0.0.1:8080/v1`) | ✅ | ⚠️ Varies | ❌ | ✅ **Zero code changes** |
-| Ephemeral idle auto-teardown | N/A | N/A | ❌ | ✅ **`--idle-timeout 15m`** |
-| Open-source & cloud-neutral | ❌ | ❌ | ✅ | ✅ **Apache-2.0, pure Rust** |
-
-### Highlights
-
-- **One-Command Ephemeral Enclaves**: Launch on demand and auto-destroy after inactivity (`--idle-timeout 15m`) or on `Ctrl-C`/`SIGTERM` so you never leave an H200/H100 burning money overnight.
-- **Drop-In OpenAI Compatibility**: Point Cursor, Open WebUI, LangChain, or any OpenAI SDK at `http://127.0.0.1:8080/v1` — zero application changes required.
-- **Fail-Closed Dual Hardware Attestation**: Verifies **Intel TDX DCAP** certificate chains (`dcap-qvl`), full `MRTD`/`RTMR0–2` firmware/kernel measurements, `RTMR3` SHA-384 event-log replay (`compose-hash`), and **NVIDIA Confidential Computing NRAS Claims v3.0 `ES384` JWKS** signatures with 1-to-1 `submods` digest binding before sending a single prompt.
-- **Startup Model Weight Verification**: Deterministically hashes read-only mounted weights (`.safetensors` / `.gguf`) via streaming SHA-256 — or reads a kernel `dm-verity` root hash — and binds the measured digest directly into hardware `report_data`. Mismatched weights abort startup before serving traffic.
-- **Application-Layer E2E Encryption**: Every request is sealed with HPKE (`X25519HkdfSha256` + `AesGcm256`) to a RAM-only enclave keypair; streaming SSE tokens return as sequence-numbered, fixed-block-padded AES-256-GCM frames with an authenticated `EndOfStream` sentinel to block MITM tampering, reordering, and silent truncation.
-
----
+<p align="center">
+  <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
+  <a href="docs/usage.md">Usage</a> &nbsp;·&nbsp;
+  <a href="docs/deployment.md">Deployment</a> &nbsp;·&nbsp;
+  <a href="docs/security.md">Security</a> &nbsp;·&nbsp;
+  <a href="docs/development.md">Development</a>
+</p>
 
 ## Quickstart
 
-### 1. Install the CLI
+**No GPU or cloud account required.** The local demo uses mock attestation and echoes your message without downloading a model.
+
+**1. Install with [Cargo](https://rustup.rs/) and start the demo.**
 
 ```bash
-# Install directly from GitHub
-cargo install --git https://github.com/Luosuu/teeup teeup-cli
-
-# Or from a local checkout
-git clone https://github.com/Luosuu/teeup.git && cd teeup
-cargo install --path crates/teeup-cli
-
-teeup --version
+cargo install --locked teeup-cli \
+  --git https://github.com/Luosuu/teeup
+teeup up --model demo --name demo
 ```
 
-### 2. Try it locally in 30 seconds (no GPU required)
+**2. Once you see `READY`, send a message from another terminal.**
 
 ```bash
-teeup up \
-  --cloud local \
-  --model Qwen/Qwen3-32B \
-  --idle-timeout 15m
-```
-
-Already running Ollama (`11434`) or local vLLM (`8000`)? Proxy your real local model through the full HPKE + attestation pipeline:
-
-```bash
-teeup up \
-  --cloud local \
-  --model qwen2.5:7b \
-  --local-upstream http://127.0.0.1:11434
-```
-
-### 3. Call it like standard OpenAI
-
-```bash
-# Inspect live attestation status, pinned measurement, and idle timer
-curl http://127.0.0.1:8080/_teeup/status
-
-# Send an end-to-end encrypted streaming chat completion
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
+API=http://127.0.0.1:8080/v1
+curl "$API/chat/completions" \
+  -H 'Content-Type: application/json' \
   -d '{
-    "model": "Qwen/Qwen3-32B",
-    "stream": true,
-    "messages": [{"role": "user", "content": "Summarize this confidential memo."}]
+    "model": "demo",
+    "messages": [{
+      "role": "user",
+      "content": "Hello, teeup!"
+    }]
   }'
 ```
 
-Or with the official Python OpenAI SDK:
+You should see `Hello, teeup!` in the reply. Press **Ctrl-C** or run `teeup down demo` to stop.
 
-```python
-from openai import OpenAI
+> [!TIP]
+> Already running a model? [Connect Ollama or vLLM](docs/usage.md#connect-a-local-model) and point your OpenAI client at `http://127.0.0.1:8080/v1`.
 
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="not-needed")
-stream = client.chat.completions.create(
-    model="Qwen/Qwen3-32B",
-    messages=[{"role": "user", "content": "Summarize this confidential memo."}],
-    stream=True,
-)
-for chunk in stream:
-    print(chunk.choices[0].delta.content or "", end="", flush=True)
-```
+## How it works
 
----
+[![Your app talks to a local proxy. The proxy encrypts requests and receives encrypted responses from a verified cloud enclave.](assets/inference-path.svg)](docs/security.md#how-teeup-v1-works)
 
-## How It Works
-
-```mermaid
-flowchart LR
-    Client["OpenAI Client<br/>(Cursor / SDK / UI)"]
-    Proxy["teeup-proxy<br/>127.0.0.1:8080"]
-    Edge["Untrusted Network<br/>(Cloud LB / CDN / Gateway)"]
-    Gateway["teeup-gateway<br/>(Inside CVM: RAM-only X25519 key)"]
-    Engine["vLLM / SGLang<br/>(Internal loopback only,<br/>no prefix cache, no logs)"]
-
-    Client -->|"Plaintext HTTP<br/>(localhost only)"| Proxy
-    Proxy -->|"1. GET /v1/attestation?nonce=...<br/>Verify Intel TDX + RTMR3 + NVIDIA NRAS"| Gateway
-    Proxy -->|"2. POST /v1/encrypted<br/>HPKE + framed AES-256-GCM + padding"| Edge
-    Edge -->|"Ciphertext only"| Gateway
-    Gateway -->|"Decrypted inside TEE"| Engine
-```
-
-1. **Enclave Boot & Weight Measurement**: Inside the Confidential VM, `teeup-gateway` generates an ephemeral X25519 keypair in encrypted memory (never persisted, never sent to an external KMS) and optionally measures mounted read-only weights (`TEEUP_MODEL_DIR` / `TEEUP_DM_VERITY_ROOTHASH_FILE`).
-2. **Cryptographic Attestation Handshake**: Before forwarding any request, `teeup-proxy` sends a fresh 32-byte `client_nonce` to `/v1/attestation`. The enclave binds:
-   ```text
-   report_data = SHA-512("teeup-v1:attestation" || enclave_pubkey || u32_be(len(model_id)) || model_id || u32_be(len(model_digest)) || model_digest || client_nonce)
-   gpu_nonce   = SHA-256("teeup-v1:gpu-nonce"   || report_data)
-   ```
-   into the hardware Intel TDX Quote (`/var/run/dstack.sock` or Linux ConfigFS TSM `/sys/kernel/config/tsm/report`) and NVIDIA SPDM GPU evidence (`nvattest` → NRAS `/v4/attest/gpu`, Claims v4.0).
-3. **Fail-Closed Client Verification**: `teeup-proxy` verifies the Intel TDX DCAP certificate chain & TCB status (`UpToDate` by default), replays `RTMR3` SHA-384 event logs to verify the exact `compose-hash` (on `dstack`), verifies the NVIDIA NRAS Claims v4.0/v3.0 `ES384` JWT, OCSP status, and per-GPU `submods` digests against official JWKS, and checks the canonical measurement and model digest against your pinned policy.
-4. **Encrypted Streaming & Idle Watchdog**: Requests are sealed via HPKE (`X25519HkdfSha256` / `HkdfSha256` / `AesGcm256`) and derive a zero-RTT streaming key via HPKE `export()`. Response headers and SSE chunks stream back as authenticated, sequence-bound, block-padded AEAD frames terminated by an encrypted `EndOfStream` frame. When no requests are in flight for `--idle-timeout`, `teeup` automatically destroys the remote CVM.
-
----
-
-## Cloud Providers
-
-| Provider (`--cloud`) | Confidential Stack | Billing Granularity | Status | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **`gcp`** | GCP Confidential VM (`a3-highgpu-1g`, Intel TDX + H100 CC) | **Per-second** (1-min min) | ✅ Live-verified | Verified live on GCP `a3-highgpu-1g` (TDX + H100 CC NRAS v4.0 + vLLM); ideal for ephemeral `--idle-timeout` |
-| **`phala`** | Phala Cloud `dstack` (Intel TDX + NVIDIA CC) | CPU hourly / GPU 24h min | ✅ Live-verified | Verified live on Intel TDX (`dstack-0.6.7`); GPU TEE best for always-on nodes (`--idle-timeout 0`) |
-| **`local`** | Built-in mock TEE + HPKE | Free | ✅ Ready | Instant local dev & CI, supports `--local-upstream` (Ollama/vLLM) |
-| **`docker`** | Local Docker Compose + vLLM | Local hardware | ✅ Ready | Hardened compose stack with GPU passthrough |
-| **`azure`** | Azure Confidential VM (`Standard_NCC40ads_H100_v5`, SEV-SNP + H100) | Per-second | 🧪 `--dry-run` preview | Renders hardened cloud-init & compose; live provisioning gated until AMD SEV-SNP verifier lands |
-
-### Prebuilt Container Images (GHCR + SLSA Attestations)
-
-Published automatically via [`.github/workflows/release-gateway.yml`](.github/workflows/release-gateway.yml) with Sigstore SLSA build provenance:
-
-- **`ghcr.io/luosuu/teeup-gateway:latest`** — Ubuntu 24.04 runtime bundling `teeup-gateway` (`linux-tdx` ConfigFS TSM + `dstack-tdx`) + NVIDIA's official signed `nvattest` & `libnvat` packages for GPU Confidential Computing.
-- **`ghcr.io/luosuu/teeup-gateway:distroless-latest`** — Minimal `distroless/cc-debian12:nonroot` image for CPU-only Intel TDX deployments (note: set `user: "0:0"` in Compose when mounting Linux ConfigFS TSM `/sys/kernel/config/tsm/report`, which is `root:root 0755`).
-
-### Deploying on GCP Confidential VM (Per-Second Ephemeral H100 CC)
-
-```bash
-# 1. Authenticate Google Cloud CLI once
-gcloud auth login
-gcloud config set project YOUR_GCP_PROJECT_ID
-
-# 2. Preview generated cloud-init & gcloud command (no resources created)
-teeup up \
-  --cloud gcp \
-  --region us-central1-a \
-  --gpu-type a3-highgpu-1g \
-  --model Qwen/Qwen2.5-7B-Instruct \
-  --idle-timeout 15m \
-  --dry-run
-
-# 3. Launch live (per-second billing, auto-destroyed after 15m idle or Ctrl-C)
-teeup up \
-  --cloud gcp \
-  --region us-central1-a \
-  --gpu-type a3-highgpu-1g \
-  --model Qwen/Qwen2.5-7B-Instruct \
-  --expected-measurement "tdx:mrtd=...:rtmr0=...:rtmr1=...:rtmr2=...:rtmr3=..." \
-  --idle-timeout 15m
-```
-
-> **Tip (Low-cost GCP Intel TDX smoke test):** Pass `--gpu-type c3-standard-4 --allow-no-gpu-attestation --insecure-allow-any-measurement` to verify live GCP Intel TDX ConfigFS TSM attestation for pennies before launching an `a3-highgpu-1g` H100 instance.
->
-> **Security Note (GCP Stock Ubuntu Images):** `--cloud gcp` disables SSH (`ssh`/`ssh.socket`), project SSH keys, OS Login, and serial port access. However, on stock Ubuntu images the GCE `startup-script` is fetched after boot and is **not** measured into Intel TDX `MRTD`/`RTMR0–3`. To defend against a malicious GCP project administrator (not only the cloud hypervisor/network), deploy `teeup-gateway` inside a measured/dm-verity boot image (e.g., GCP Confidential Space or `dstack`).
-
-### Deploying on Phala Cloud (`dstack`)
-
-```bash
-# Authenticate via PHALA_CLOUD_API_KEY / PHALA_API_TOKEN (or ./.env)
-export PHALA_CLOUD_API_KEY="your-phala-api-key"
-
-teeup up \
-  --cloud phala \
-  --model Qwen/Qwen2.5-7B-Instruct \
-  --gpu-type h200.small \
-  --expected-measurement "tdx:mrtd=...:rtmr0=...:rtmr1=...:rtmr2=...:compose=..." \
-  --idle-timeout 0
-```
-
-> **Tip (First-time bootstrap):** On your first launch of a new image/compose, pass `--insecure-allow-any-measurement` once to inspect the verified canonical measurement returned by `/_teeup/status`, then pin it with `--expected-measurement` for all subsequent sessions.
-
-### Verifying Model Weights (Anti-Downgrade)
-
-Prevent a malicious host from silently swapping model weights on disk:
-
-```bash
-# Compute a deterministic streaming SHA-256 digest (constant memory even for 100GB+ weights)
-teeup digest /path/to/Qwen3-32B
-# => sha256:9f86d081...
-
-# Mount weights read-only into both vLLM and teeup-gateway, and pin the digest on both sides
-teeup up \
-  --cloud local \
-  --model Qwen/Qwen3-32B \
-  --model-dir /path/to/Qwen3-32B \
-  --expected-model-digest sha256:9f86d081...
-```
-
----
-
-## Security Model
-
-### Protections Enforced by Default
-
-| Threat | Mitigation in `teeup` |
-| :--- | :--- |
-| Cloud provider / proxy snooping on prompts or tokens | Application-layer HPKE RFC 9180 + AES-256-GCM; private key exists only inside TEE memory and is zeroized on drop |
-| Booting modified gateway/compose or untrusted VM | Intel TDX DCAP (`dcap-qvl`) + canonical `mrtd`/`rtmr0–2` anchoring + `RTMR3` SHA-384 event-log replay rejecting duplicate `compose-hash` entries |
-| Spoofed or non-CC GPU attached to CVM | NVIDIA NRAS Claims v3.0 `ES384` JWKS verification checking `iss`, `exp`/`nbf`, `eat_nonce`, `secboot=true`, `dbgstat=disabled`, `measres=success`, and 1-to-1 signed `submods` digests |
-| Silent model substitution or weight tampering | Startup streaming SHA-256 / `dm-verity` root hash bound into `report_data`; fail-closed against self-comparison without a real mounted volume |
-| Stream truncation, chunk reordering, or length side-channels | Monotonic AEAD sequence nonces, authenticated `EndOfStream` frame, strict pre-head/duplicate-head rejection, and encrypted fixed-block padding (`--padding-block 256`) |
-| Cross-user state leakage inside inference engine | Generated manifests enforce `--no-enable-prefix-caching`, `--disable-log-requests`, internal-only networking for vLLM, and `--no-public-logs` on Phala |
-
-### Production Checklist
-
-- Always pin `--expected-measurement` (fail-closed by default when omitted).
-- Never pass `--insecure-allow-mock`, `--insecure-allow-any-measurement`, `--allow-tcb-out-of-date`, or `--allow-no-gpu-attestation` in production.
-- Pin model weights with `--model-dir` + `--expected-model-digest` (or a `dm-verity` root hash file via `TEEUP_DM_VERITY_ROOTHASH_FILE`).
-- Verify container provenance before pinning image digests (`gh attestation verify oci://ghcr.io/luosuu/teeup-gateway:latest --owner Luosuu`).
-
----
-
-## CLI Reference
-
-| Command | Description |
-| :--- | :--- |
-| `teeup up [OPTIONS]` | Provision an ephemeral confidential instance, verify hardware attestation, start `teeup-proxy`, and run the idle auto-teardown watchdog |
-| `teeup down [NAME \| --all]` | Destroy one or all running cloud instances and remove local session metadata |
-| `teeup ps` | List tracked sessions in `~/.teeup/sessions` (`0700`/`0600`) |
-| `teeup status [NAME]` | Inspect live cloud state and remote attestation status (`/_teeup/status`) |
-| `teeup digest <PATH>` | Compute deterministic streaming `sha256:...` digest for a model file/directory (or normalize a `dm-verity` root hash file) |
-
-Run `teeup up --help` for the complete list of flags and environment variables.
-
----
-
-## Architecture & Crates
-
-```text
-crates/
-├── protocol/         # teeup-v1 wire types, HPKE RFC 9180, framed AES-256-GCM, padding, model hashing
-├── verifier/         # Intel TDX DCAP (dcap-qvl), RTMR3 SHA-384 replay, pure-Rust p384 NVIDIA NRAS JWKS
-├── enclave-gateway/  # Remote CVM gateway (dstack.sock, nvattest + NRAS, startup weight verification, zero-log)
-├── local-proxy/      # Drop-in localhost OpenAI proxy (127.0.0.1:8080/v1), /_teeup/status, idle clock
-└── teeup-cli/        # `teeup` CLI, session store, CloudProvider backends, idle auto-teardown watchdog
-```
-
-### Development & Testing
-
-```bash
-# Run the full workspace unit & end-to-end test suite (30 tests)
-cargo test --workspace
-
-# Build standalone gateway or proxy binaries
-cargo build --release --bin teeup-gateway
-cargo build --release --bin teeup-proxy
-```
-
----
-
-## License
-
-Licensed under the [Apache License 2.0](Cargo.toml).
+- **Verify the hardware.** On [GCP or Phala](docs/deployment.md), teeup checks Intel TDX and NVIDIA GPU attestation before sending your first prompt. You can also [pin model weights](docs/security.md#verify-model-weights).
+- **Keep prompts private.** The local proxy encrypts requests for the enclave. Streamed tokens stay encrypted on the way back.
+- **Stop idle GPUs.** The foreground launcher shuts down the instance after 15 idle minutes by default. [Configure timeouts and recovery](docs/usage.md#session-recovery).

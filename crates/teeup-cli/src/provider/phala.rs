@@ -30,7 +30,11 @@ impl CloudProvider for PhalaProvider {
         "phala"
     }
 
-    async fn up(&self, spec: &DeploySpec) -> Result<ProvisionedInstance> {
+    async fn provision(
+        &self,
+        spec: &DeploySpec,
+        checkpoint: &super::Checkpoint<'_>,
+    ) -> Result<ProvisionedInstance> {
         let compose_path = spec.workdir.join("docker-compose.dstack.yml");
         let manifest = render_confidential_compose(spec, true)?;
         fs::write(&compose_path, &manifest)?;
@@ -43,6 +47,18 @@ impl CloudProvider for PhalaProvider {
         if let Some(r) = &spec.region_or_zone {
             validate_cli_arg("Phala region", r)?;
         }
+        let instance = |instance_id, remote_gateway_url| ProvisionedInstance {
+            instance_id,
+            remote_gateway_url,
+            allow_mock_attestation: false,
+            expected_mock_signer_b64: None,
+            expected_measurement: None,
+            resolved_model_digest: spec.model_digest.clone(),
+            metadata: BTreeMap::from([(
+                "compose_path".to_string(),
+                compose_path.display().to_string(),
+            )]),
+        };
         let (instance_id, remote_gateway_url) = if spec.dry_run {
             println!("[dry-run] Wrote dstack compose file: {}", compose_path.display());
             let mut preview = format!(
@@ -67,7 +83,7 @@ impl CloudProvider for PhalaProvider {
                 )
             })?;
 
-            let mut cmd = Command::new("phala");
+            let mut cmd = super::provider_command("phala");
             apply_phala_auth_env(&mut cmd, &api_key);
             cmd.args(["deploy", "-c"])
                 .arg(&compose_path)
@@ -95,29 +111,19 @@ impl CloudProvider for PhalaProvider {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let (id, fallback_url) = parse_phala_deploy_output(&stdout, &cvm_name);
             validate_cli_arg("Phala instance_id", &id)?;
+            checkpoint(&instance(id.clone(), fallback_url.clone()))?;
             let resolved_url = fetch_phala_cvm_endpoint(&api_key, &id)
                 .await
                 .unwrap_or(fallback_url);
             (id, resolved_url)
         };
 
-        Ok(ProvisionedInstance {
-            instance_id,
-            remote_gateway_url,
-            allow_mock_attestation: false,
-            expected_mock_signer_b64: None,
-            expected_measurement: None,
-            resolved_model_digest: spec.model_digest.clone(),
-            metadata: BTreeMap::from([(
-                "compose_path".to_string(),
-                compose_path.display().to_string(),
-            )]),
-        })
+        Ok(instance(instance_id, remote_gateway_url))
     }
 
     async fn status(&self, session: &SessionRecord) -> Result<ProviderStatus> {
         validate_cli_arg("Phala instance_id", &session.instance_id)?;
-        let mut cmd = Command::new("phala");
+        let mut cmd = super::provider_command("phala");
         if let Some(key) = resolve_phala_api_key() {
             apply_phala_auth_env(&mut cmd, &key);
         }
@@ -145,7 +151,7 @@ impl CloudProvider for PhalaProvider {
 
     async fn down(&self, session: &SessionRecord) -> Result<()> {
         validate_cli_arg("Phala instance_id", &session.instance_id)?;
-        let mut cmd = Command::new("phala");
+        let mut cmd = super::provider_command("phala");
         if let Some(key) = resolve_phala_api_key() {
             apply_phala_auth_env(&mut cmd, &key);
         }
@@ -215,7 +221,7 @@ fn read_key_from_dotenv(path: &Path, keys: &[&str]) -> Option<String> {
 }
 
 async fn fetch_phala_cvm_endpoint(api_key: &str, cvm_id: &str) -> Option<String> {
-    let mut cmd = Command::new("phala");
+    let mut cmd = super::provider_command("phala");
     apply_phala_auth_env(&mut cmd, api_key);
     let output = cmd
         .args(["cvms", "get", cvm_id, "--json"])
