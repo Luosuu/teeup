@@ -27,7 +27,7 @@
 
 **teeup** is an open, cloud-neutral launcher, local proxy, and cryptographic protocol (`teeup-v1`) for running private LLMs inside hardware Trusted Execution Environments (TEEs).
 
-With a single command, `teeup` provisions an ephemeral confidential enclave, cryptographically verifies both the **CPU TEE (Intel TDX)** and **GPU Confidential Computing (NVIDIA CC)** hardware along with **measured model weights**, exposes a standard `http://127.0.0.1:8080/v1` OpenAI-compatible API locally, encrypts every prompt and streamed token end-to-end (**HPKE RFC 9180 + framed AES-256-GCM**), and automatically tears down the remote instance when idle.
+With a single command, `teeup` provisions an ephemeral confidential enclave, cryptographically verifies both the **CPU TEE (Intel TDX)** and **GPU Confidential Computing (NVIDIA CC)** hardware and optionally checks **mounted model weights**, exposes a standard `http://127.0.0.1:8080/v1` OpenAI-compatible API locally, encrypts every prompt and streamed token end-to-end (**HPKE RFC 9180 + framed AES-256-GCM**), and automatically tears down the remote instance when idle.
 
 The cloud provider, hypervisor, load balancer, and reverse proxy **never see plaintext prompts, responses, or ephemeral decryption keys**.
 
@@ -44,7 +44,7 @@ The cloud provider, hypervisor, load balancer, and reverse proxy **never see pla
 
 ### Highlights
 
-- **One-Command Ephemeral Enclaves**: Launch on demand and auto-destroy after inactivity (`--idle-timeout 15m`) or on `Ctrl-C`/`SIGTERM` so you never leave an H200/H100 burning money overnight.
+- **One-Command Ephemeral Enclaves**: Launch on demand and auto-destroy after inactivity (`--idle-timeout 15m`) or on `Ctrl-C`/`SIGTERM` while the foreground launcher is running. See [session recovery](#session-recovery) for interrupted launches.
 - **Drop-In OpenAI Compatibility**: Point Cursor, Open WebUI, LangChain, or any OpenAI SDK at `http://127.0.0.1:8080/v1` — zero application changes required.
 - **Fail-Closed Dual Hardware Attestation**: Verifies **Intel TDX DCAP** certificate chains (`dcap-qvl`), full `MRTD`/`RTMR0–2` firmware/kernel measurements, `RTMR3` SHA-384 event-log replay (`compose-hash`), and **NVIDIA Confidential Computing NRAS Claims v3.0 `ES384` JWKS** signatures with 1-to-1 `submods` digest binding before sending a single prompt.
 - **Startup Model Weight Verification**: Deterministically hashes read-only mounted weights (`.safetensors` / `.gguf`) via streaming SHA-256 — or reads a kernel `dm-verity` root hash — and binds the measured digest directly into hardware `report_data`. Mismatched weights abort startup before serving traffic.
@@ -67,7 +67,9 @@ cargo install --path crates/teeup-cli
 teeup --version
 ```
 
-### 2. Try it locally in 30 seconds (no GPU required)
+### 2. Try the local echo server (no GPU required)
+
+This uses software mock attestation and echoes the prompt. It exercises the encrypted transport without loading or downloading Qwen. Local Docker also uses mock attestation, with a real vLLM backend.
 
 ```bash
 teeup up \
@@ -84,6 +86,8 @@ teeup up \
   --model qwen2.5:7b \
   --local-upstream http://127.0.0.1:11434
 ```
+
+The upstream must list your exact model ID at `/v1/models`. Use that ID in requests too. The examples below use the echo server.
 
 ### 3. Call it like standard OpenAI
 
@@ -117,6 +121,15 @@ for chunk in stream:
 ```
 
 ---
+
+## Session recovery
+
+- `teeup up` reserves the session name and local port before provisioning. For foreground GCP or Phala sessions, supply a pinned measurement or explicitly opt into bootstrap. Use a different name for dry runs while a session is active.
+- READY means the gateway passed verification and encrypted `GET /v1/models` listed the configured model within `--ready-timeout-secs`. This checks discovery. Send a chat request to test generation. Gateway and proxy `/healthz` endpoints report process liveness. `/_teeup/status` checks model availability without extending the idle timeout and returns HTTP 503 when unavailable.
+- Run `teeup down NAME` in another terminal with the same home directory. It requests shutdown from the owner and waits up to 60 seconds. Ctrl-C and SIGTERM during startup wait for an in-progress create command to finish before cleanup. If deletion fails, inspect `teeup ps`, confirm the instance in the provider console, then retry `teeup down NAME`. A damaged session file is reported separately by `down --all`.
+- GCP stores the project, zone and numeric VM ID. A unique label identifies a pending launch if the create response is lost. For older unscoped records, verify the original project and VM ID manually in Google Cloud before cleanup. TeeUp refuses to guess from your active project. Stop older local sessions in their original terminal.
+- `--detach` skips the local proxy, verification and idle watchdog. A machine crash or SIGKILL also stops the watchdog. For a separate GCP lifetime limit, set `TEEUP_GCP_MAX_RUN_DURATION=2h` before launch on supported VM types. GCP deletes the VM at the deadline even during active inference. This limit is opt-in.
+- `TEEUP_READ_TIMEOUT_SECS` controls the maximum wait between network reads on the proxy and gateway (default 300 seconds). Increase it for long silent generations. A streaming response can run longer while data continues to arrive.
 
 ## How It Works
 
@@ -210,35 +223,35 @@ teeup up \
 
 > **Tip (First-time bootstrap):** On your first launch of a new image/compose, pass `--insecure-allow-any-measurement` once to inspect the verified canonical measurement returned by `/_teeup/status`, then pin it with `--expected-measurement` for all subsequent sessions.
 
-### Verifying Model Weights (Anti-Downgrade)
+### Verifying Model Weights
 
-Prevent a malicious host from silently swapping model weights on disk:
+Hardware attestation and weight verification are separate. The GCP and Phala examples above download by model ID and leave weights **unmeasured**. With `--model-dir`, the gateway hashes the mounted files. Adding `--expected-model-digest` pins the hash and makes a mismatch fatal. The CLI rejects a pin without a directory or file.
+
+For a Docker host with an NVIDIA GPU, stage a complete model directory with real files, including the tokenizer and configuration. Use a trusted copy when computing the digest.
 
 ```bash
-# Compute a deterministic streaming SHA-256 digest (constant memory even for 100GB+ weights)
-teeup digest /path/to/Qwen3-32B
-# => sha256:9f86d081...
-
-# Mount weights read-only into both vLLM and teeup-gateway, and pin the digest on both sides
-teeup up \
-  --cloud local \
-  --model Qwen/Qwen3-32B \
-  --model-dir /path/to/Qwen3-32B \
-  --expected-model-digest sha256:9f86d081...
+MODEL_DIR=/absolute/path/to/Qwen3-32B
+DIGEST=$(teeup digest "$MODEL_DIR") || exit 1
+teeup up --cloud docker --model Qwen/Qwen3-32B \
+  --model-dir "$MODEL_DIR" --expected-model-digest "$DIGEST"
 ```
+
+The gateway and vLLM share the read-only mount at `/models`. The API still uses `Qwen/Qwen3-32B`. On a remote host, arrange for the model volume to be populated and mounted at the specified absolute path **on the VM before Compose starts**. The launcher does not upload files from your laptop. The stock GCP script does not stage a separate volume.
+
+In `--cloud local`, a directory check covers only the files you supplied. It cannot prove which weights a separate Ollama or vLLM process uses. The built-in echo server loads no weights.
 
 ---
 
 ## Security Model
 
-### Protections Enforced by Default
+### Protections and prerequisites
 
 | Threat | Mitigation in `teeup` |
 | :--- | :--- |
 | Cloud provider / proxy snooping on prompts or tokens | Application-layer HPKE RFC 9180 + AES-256-GCM; private key exists only inside TEE memory and is zeroized on drop |
 | Booting modified gateway/compose or untrusted VM | Intel TDX DCAP (`dcap-qvl`) + canonical `mrtd`/`rtmr0–2` anchoring + `RTMR3` SHA-384 event-log replay rejecting duplicate `compose-hash` entries |
 | Spoofed or non-CC GPU attached to CVM | NVIDIA NRAS Claims v3.0 `ES384` JWKS verification checking `iss`, `exp`/`nbf`, `eat_nonce`, `secboot=true`, `dbgstat=disabled`, `measres=success`, and 1-to-1 signed `submods` digests |
-| Silent model substitution or weight tampering | Startup streaming SHA-256 / `dm-verity` root hash bound into `report_data`; fail-closed against self-comparison without a real mounted volume |
+| Silent model substitution or weight tampering | Requires mounted weights with a trusted digest or a measured `dm-verity` root hash bound into `report_data` |
 | Stream truncation, chunk reordering, or length side-channels | Monotonic AEAD sequence nonces, authenticated `EndOfStream` frame, strict pre-head/duplicate-head rejection, and encrypted fixed-block padding (`--padding-block 256`) |
 | Cross-user state leakage inside inference engine | Generated manifests enforce `--no-enable-prefix-caching`, `--disable-log-requests`, internal-only networking for vLLM, and `--no-public-logs` on Phala |
 
@@ -279,8 +292,10 @@ crates/
 ### Development & Testing
 
 ```bash
-# Run the full workspace unit & end-to-end test suite (30 tests)
-cargo test --workspace
+# Run the workspace tests and Linux CLI checks (Python 3, no cloud credentials)
+cargo test --workspace --locked
+cargo build --locked --bin teeup
+python3 crates/teeup-cli/tests/process.py target/debug/teeup
 
 # Build standalone gateway or proxy binaries
 cargo build --release --bin teeup-gateway
