@@ -23,7 +23,11 @@ impl CloudProvider for AzureProvider {
         "azure"
     }
 
-    async fn up(&self, spec: &DeploySpec) -> Result<ProvisionedInstance> {
+    async fn provision(
+        &self,
+        spec: &DeploySpec,
+        _checkpoint: &super::Checkpoint<'_>,
+    ) -> Result<ProvisionedInstance> {
         let resource_group = spec
             .region_or_zone
             .clone()

@@ -3,7 +3,6 @@ use std::{collections::BTreeMap, fs};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::{
     provider::{
@@ -29,7 +28,11 @@ impl CloudProvider for GcpProvider {
         "gcp"
     }
 
-    async fn up(&self, spec: &DeploySpec) -> Result<ProvisionedInstance> {
+    async fn provision(
+        &self,
+        spec: &DeploySpec,
+        checkpoint: &super::Checkpoint<'_>,
+    ) -> Result<ProvisionedInstance> {
         let zone = spec
             .region_or_zone
             .clone()
@@ -84,58 +87,18 @@ impl CloudProvider for GcpProvider {
             create_args.push(format!("--provisioning-model={model}"));
         }
 
-        let remote_gateway_url = if spec.dry_run {
-            println!(
-                "[dry-run] Wrote GCP startup script: {}",
-                startup_script_path.display()
-            );
-            println!("[dry-run] Would run: gcloud {}", create_args.join(" "));
-            "http://<gcp-external-ip>:9000".to_string()
-        } else {
-            tracing::warn!(
-                "GCP stock Ubuntu startup-script runs after TDX boot and is not measured into MRTD/RTMR0-3; use a measured/dm-verity boot image (e.g. Confidential Space) to defend against malicious GCP project admins"
-            );
-            ensure_gcp_firewall_rule().await?;
-
-            let output = Command::new("gcloud")
-                .args(&create_args)
-                .output()
-                .await
-                .context(
-                    "failed to run `gcloud compute instances create` (install Google Cloud CLI and run `gcloud auth login && gcloud config set project <PROJECT_ID>`)",
-                )?;
-
-            if !output.status.success() {
-                bail!(
-                    "gcloud compute instances create failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
+        if let Ok(duration) = std::env::var("TEEUP_GCP_MAX_RUN_DURATION") {
+            let seconds = crate::duration::parse_duration_secs(&duration)?;
+            if seconds == 0 {
+                bail!("TEEUP_GCP_MAX_RUN_DURATION must be positive");
             }
+            create_args.push(format!("--max-run-duration={seconds}s"));
+            create_args.push("--instance-termination-action=DELETE".into());
+        }
 
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let Some(external_ip) = extract_gcp_external_ip(&stdout) else {
-                // Best-effort cleanup so a created H100 VM is never leaked if natIP is missing.
-                let _ = Command::new("gcloud")
-                    .args([
-                        "compute",
-                        "instances",
-                        "delete",
-                        &instance_name,
-                        &format!("--zone={zone}"),
-                        "--quiet",
-                    ])
-                    .output()
-                    .await;
-                bail!(
-                    "GCP instance '{instance_name}' created without external natIP; deleted instance to prevent billing leak"
-                );
-            };
-            format!("http://{external_ip}:9000")
-        };
-
-        Ok(ProvisionedInstance {
+        let mut instance = ProvisionedInstance {
             instance_id: instance_name,
-            remote_gateway_url,
+            remote_gateway_url: String::new(),
             allow_mock_attestation: false,
             expected_mock_signer_b64: None,
             expected_measurement: None,
@@ -148,60 +111,79 @@ impl CloudProvider for GcpProvider {
                     startup_script_path.display().to_string(),
                 ),
             ]),
-        })
+        };
+        if spec.dry_run {
+            println!(
+                "[dry-run] Wrote GCP startup script: {}",
+                startup_script_path.display()
+            );
+            println!(
+                "[dry-run] Would run: gcloud {} --project=<active-project> --labels=teeup-session=<unique-id>",
+                create_args.join(" ")
+            );
+            instance.remote_gateway_url = "http://<gcp-external-ip>:9000".into();
+            return Ok(instance);
+        }
+        tracing::warn!(
+            "GCP stock Ubuntu startup-script runs after TDX boot and is not measured into MRTD/RTMR0-3; use a measured/dm-verity boot image to defend against malicious GCP project admins"
+        );
+        let project = active_project().await?;
+        ensure_gcp_firewall_rule(&project).await?;
+        let label = format!("{:032x}", rand::random::<u128>());
+        create_args.push(format!("--project={project}"));
+        create_args.push(format!("--labels=teeup-session={label}"));
+        instance.metadata.insert("project".into(), project);
+        instance.metadata.insert("owner_label".into(), label);
+        // A crash or lost create response must leave enough information to
+        // distinguish our VM from an unrelated instance with the same name.
+        checkpoint(&instance)?;
+        let output = super::provider_command("gcloud")
+            .args(&create_args)
+            .output()
+            .await
+            .context("failed to run gcloud create")?;
+        if !output.status.success() {
+            bail!(
+                "gcloud compute instances create failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed: Value = serde_json::from_str(&stdout)?;
+        let vm = parsed.as_array().and_then(|a| a.first()).unwrap_or(&parsed);
+        let id = numeric_id(vm).context("GCP did not return the instance ID")?;
+        instance.metadata.insert("gcp_id".into(), id);
+        checkpoint(&instance)?;
+        let ip = extract_gcp_external_ip(&stdout)
+            .context("GCP instance created without external natIP")?;
+        instance.remote_gateway_url = format!("http://{ip}:9000");
+        Ok(instance)
     }
 
     async fn status(&self, session: &SessionRecord) -> Result<ProviderStatus> {
-        validate_cli_arg("GCP instance_id", &session.instance_id)?;
-        let zone = session
-            .metadata
-            .get("zone")
-            .map(String::as_str)
-            .unwrap_or("us-central1-a");
-        validate_cli_arg("GCP zone", zone)?;
-        let output = Command::new("gcloud")
-            .args([
-                "compute",
-                "instances",
-                "describe",
-                &session.instance_id,
-                &format!("--zone={zone}"),
-                "--format=value(status)",
-            ])
-            .output()
-            .await
-            .context("failed to run `gcloud compute instances describe`")?;
-        let state = if output.status.success() {
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        } else {
-            "unknown".to_string()
+        let target = Target::from_session(session)?;
+        let vm = target.describe(session).await?;
+        let state = match vm {
+            Some(v) => v["status"].as_str().unwrap_or("unknown").to_string(),
+            None => "absent".into(),
         };
         Ok(ProviderStatus {
             state,
-            detail: Some(format!("zone={zone}")),
+            detail: Some(format!("project={} zone={}", target.project, target.zone)),
         })
     }
 
     async fn down(&self, session: &SessionRecord) -> Result<()> {
-        validate_cli_arg("GCP instance_id", &session.instance_id)?;
-        let zone = session
-            .metadata
-            .get("zone")
-            .map(String::as_str)
-            .unwrap_or("us-central1-a");
-        validate_cli_arg("GCP zone", zone)?;
-        let output = Command::new("gcloud")
-            .args([
-                "compute",
-                "instances",
-                "delete",
-                &session.instance_id,
-                &format!("--zone={zone}"),
-                "--quiet",
-            ])
+        let target = Target::from_session(session)?;
+        if target.describe(session).await?.is_none() {
+            return Ok(());
+        }
+        let output = target
+            .command("delete")
+            .arg("--quiet")
             .output()
             .await
-            .context("failed to run `gcloud compute instances delete`")?;
+            .context("failed to run gcloud compute instances delete")?;
         if !output.status.success() {
             bail!(
                 "gcloud delete failed: {}",
@@ -209,6 +191,106 @@ impl CloudProvider for GcpProvider {
             );
         }
         Ok(())
+    }
+}
+
+async fn active_project() -> Result<String> {
+    let project = match std::env::var("CLOUDSDK_CORE_PROJECT") {
+        Ok(project) => project,
+        Err(_) => {
+            let out = super::provider_command("gcloud")
+                .args(["config", "get-value", "project"])
+                .output()
+                .await?;
+            if !out.status.success() {
+                bail!("cannot resolve active GCP project");
+            }
+            String::from_utf8(out.stdout)?.trim().to_owned()
+        }
+    };
+    validate_cli_arg("GCP project", &project)?;
+    Ok(project)
+}
+
+fn numeric_id(vm: &Value) -> Option<String> {
+    vm["id"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| vm["id"].as_u64())
+        .map(|n| n.to_string())
+}
+
+struct Target<'a> {
+    project: &'a str,
+    zone: &'a str,
+    name: &'a str,
+}
+
+impl<'a> Target<'a> {
+    fn from_session(session: &'a SessionRecord) -> Result<Self> {
+        let project = session.metadata.get("project").context(
+            "unscoped GCP record: verify project and numeric gcp_id manually before cleanup",
+        )?;
+        let zone = session.metadata.get("zone").context("missing GCP zone")?;
+        validate_cli_arg("GCP project", project)?;
+        validate_cli_arg("GCP zone", zone)?;
+        validate_cli_arg("GCP instance", &session.instance_id)?;
+        Ok(Self {
+            project,
+            zone,
+            name: &session.instance_id,
+        })
+    }
+
+    fn command(&self, action: &str) -> tokio::process::Command {
+        let mut cmd = super::provider_command("gcloud");
+        cmd.args([
+            "compute",
+            "instances",
+            action,
+            self.name,
+            &format!("--project={}", self.project),
+            &format!("--zone={}", self.zone),
+        ]);
+        cmd
+    }
+
+    async fn describe(&self, session: &SessionRecord) -> Result<Option<Value>> {
+        let out = self
+            .command("describe")
+            .arg("--format=json")
+            .output()
+            .await?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let resource = format!(
+                "projects/{}/zones/{}/instances/{}",
+                self.project, self.zone, self.name
+            );
+            if err.contains(&format!("'{resource}' was not found")) {
+                return Ok(None);
+            }
+            bail!("cannot verify GCP instance identity: {err}");
+        }
+        let vm: Value = serde_json::from_slice(&out.stdout)?;
+        let matches = if let Some(id) = session.metadata.get("gcp_id") {
+            numeric_id(&vm).as_ref() == Some(id)
+        } else {
+            // Only a pre-create checkpoint can lack the numeric ID.
+            session
+                .metadata
+                .get("owner_label")
+                .is_some_and(|label| vm["labels"]["teeup-session"].as_str() == Some(label.as_str()))
+        };
+        if !matches {
+            bail!(
+                "GCP instance identity mismatch for {} in {}/{}; refusing to act",
+                self.name,
+                self.project,
+                self.zone
+            );
+        }
+        Ok(Some(vm))
     }
 }
 
@@ -275,8 +357,9 @@ pub fn resolve_gcp_provisioning_model(machine_type: &str) -> Option<String> {
     }
 }
 
-async fn ensure_gcp_firewall_rule() -> Result<()> {
-    let check = Command::new("gcloud")
+async fn ensure_gcp_firewall_rule(project: &str) -> Result<()> {
+    let check = super::provider_command("gcloud")
+        .arg(format!("--project={project}"))
         .args([
             "compute",
             "firewall-rules",
@@ -293,7 +376,8 @@ async fn ensure_gcp_firewall_rule() -> Result<()> {
         return Ok(());
     }
 
-    let create = Command::new("gcloud")
+    let create = super::provider_command("gcloud")
+        .arg(format!("--project={project}"))
         .args([
             "compute",
             "firewall-rules",

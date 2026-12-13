@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, io::Write, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -57,27 +57,70 @@ impl SessionStore {
         Ok(self.root_dir.join("sessions").join(format!("{safe}.json")))
     }
 
+    /// Retain this handle throughout provisioning, serving and teardown. Never
+    /// unlink lock files: replacing the inode could allow a second owner.
+    pub fn try_lock(&self, name: &str) -> Result<Option<fs::File>> {
+        let safe = validate_session_name(name)?;
+        let path = self.root_dir.join("sessions").join(format!("{safe}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(err)) => Err(err.into()),
+        }
+    }
+
+    pub fn stop_path(&self, name: &str, generation: u128) -> Result<PathBuf> {
+        Ok(self.workdir_for(name)?.join(format!("stop-{generation}")))
+    }
+
     pub fn save(&self, session: &SessionRecord) -> Result<()> {
         let path = self.session_file(&session.name)?;
         let json = serde_json::to_string_pretty(session)?;
-        fs::write(&path, json)
-            .with_context(|| format!("failed to write session file '{}'", path.display()))?;
-        restrict_file_permissions(&path);
-        Ok(())
+        let tmp = path.with_extension(format!("{}.tmp", rand::random::<u128>()));
+        let write = || -> std::io::Result<()> {
+            let mut file = fs::File::create_new(&tmp)?;
+            restrict_file_permissions(&tmp);
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)
+        };
+        write()
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })
+            .with_context(|| format!("failed to write session file '{}'", path.display()))
     }
 
     pub fn load(&self, name: &str) -> Result<Option<SessionRecord>> {
         let path = self.session_file(name)?;
-        if !path.exists() {
-            return Ok(None);
+        let raw = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result.with_context(|| format!("failed to read {}", path.display()))?,
+        };
+        let rec: SessionRecord = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid session file {}", path.display()))?;
+        if rec.name != validate_session_name(name)? {
+            bail!("session name mismatch in {}", path.display());
         }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read session file '{}'", path.display()))?;
-        let rec: SessionRecord = serde_json::from_str(&raw)?;
         Ok(Some(rec))
     }
 
     pub fn list(&self) -> Result<Vec<SessionRecord>> {
+        let mut errors = Vec::new();
+        let records = self.list_with_errors(&mut errors)?;
+        if !errors.is_empty() {
+            bail!("{}", errors.join("\n"));
+        }
+        Ok(records)
+    }
+
+    pub fn list_with_errors(&self, errors: &mut Vec<String>) -> Result<Vec<SessionRecord>> {
         let dir = self.root_dir.join("sessions");
         let mut out = Vec::new();
         for entry in fs::read_dir(&dir)? {
@@ -86,10 +129,18 @@ impl SessionStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(rec) = serde_json::from_str::<SessionRecord>(&raw) {
-                    out.push(rec);
-                }
+            let Some(name) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|name| validate_session_name(name).as_deref().ok() == Some(*name))
+            else {
+                errors.push(format!("invalid session filename {}", path.display()));
+                continue;
+            };
+            match self.load(name) {
+                Ok(Some(rec)) => out.push(rec),
+                Ok(None) => (),
+                Err(e) => errors.push(format!("{e:#}")),
             }
         }
         out.sort_by_key(|r| r.created_at_unix);
