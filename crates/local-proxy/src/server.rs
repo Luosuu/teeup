@@ -9,8 +9,8 @@ use axum::{
     routing::{any, get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use teeup_protocol::{framing::InnerHttpRequest, is_hop_by_hop_header};
 use serde_json::json;
+use teeup_protocol::{framing::InnerHttpRequest, is_hop_by_hop_header};
 
 use crate::client::AttestedClient;
 
@@ -29,12 +29,28 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn teeup_status(State(client): State<Arc<AttestedClient>>) -> impl IntoResponse {
+    let ready = match client.current_enclave().await {
+        Some(enclave) => matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.probe_model(&enclave.model_id)
+            )
+            .await,
+            Ok(Ok(()))
+        ),
+        None => false,
+    };
     let idle_seconds = client.idle_seconds();
     let in_flight = client.in_flight_requests();
     match client.current_enclave().await {
         Some(enclave) => (
-            StatusCode::OK,
+            if ready {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
             Json(json!({
+                "ready": ready,
                 "verified": true,
                 "idle_seconds": idle_seconds,
                 "in_flight_requests": in_flight,
@@ -45,6 +61,7 @@ async fn teeup_status(State(client): State<Arc<AttestedClient>>) -> impl IntoRes
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "verified": false,
+                "ready": false,
                 "idle_seconds": idle_seconds,
                 "in_flight_requests": in_flight,
                 "error": "no verified enclave pinned"

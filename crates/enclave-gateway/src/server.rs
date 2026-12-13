@@ -53,6 +53,7 @@ impl GatewayState {
     pub fn new(config: GatewayConfig, attestation: Arc<dyn AttestationProvider>) -> anyhow::Result<Self> {
         let http_client = reqwest::Client::builder()
             .no_proxy()
+            .read_timeout(teeup_protocol::inference_read_timeout().map_err(anyhow::Error::msg)?)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("failed to build upstream reqwest client")?;
@@ -362,7 +363,11 @@ fn stream_encrypted_response(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
 
     tokio::spawn(async move {
-        let upstream_resp = match req_builder.send().await {
+        let response = tokio::select! {
+            _ = tx.closed() => return,
+            result = req_builder.send() => result,
+        };
+        let upstream_resp = match response {
             Ok(r) => r,
             Err(err) => {
                 let msg = format!("upstream inference engine unreachable: {err}");
@@ -396,7 +401,10 @@ fn stream_encrypted_response(
         }
 
         let mut body_stream = upstream_resp.bytes_stream();
-        while let Some(item) = body_stream.next().await {
+        while let Some(item) = tokio::select! {
+            _ = tx.closed() => return,
+            item = body_stream.next() => item,
+        } {
             match item {
                 Ok(chunk) if chunk.is_empty() => continue,
                 Ok(chunk) => {
