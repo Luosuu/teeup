@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 174" width="900" height="174" role="img" aria-labelledby="title desc">
+  <title id="title">How teeup connects your app to a cloud GPU</title>
+  <desc id="desc">An OpenAI client sends local HTTP to the teeup proxy. The proxy and the gateway inside the verified cloud enclave exchange encrypted requests and responses.</desc>
+  <defs>
+    <linearGradient id="surface">
+      <stop stop-color="#0d1629"/>
+      <stop offset="1" stop-color="#0a2029"/>
+    </linearGradient>
+    <linearGradient id="wire">
+      <stop stop-color="#43d9f2"/>
+      <stop offset="1" stop-color="#33dfad"/>
+    </linearGradient>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#7694b1" opacity=".18"/>
+    </pattern>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle }
+      .zone { font-weight: 700; font-size: 14px; letter-spacing: 2px }
+      .node { fill: #f1f6ff; font-weight: 600; font-size: 21px }
+      .link { fill: #aec5da; font-size: 15px }
+    </style>
+  </defs>
+  <rect width="900" height="174" rx="16" fill="url(#surface)"/>
+  <rect width="900" height="174" rx="16" fill="url(#dots)"/>
+  <rect x="18" y="16" width="410" height="142" rx="12" fill="#102139" stroke="#28516d"/>
+  <rect x="662" y="16" width="220" height="142" rx="12" fill="#0b2d32" stroke="#176459"/>
+  <text x="223" y="44" class="zone" fill="#66daf4">YOUR DEVICE</text>
+  <text x="772" y="44" class="zone" fill="#50e0b8">CLOUD GPU</text>
+  <g fill="none" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round">
+    <g stroke="#66daf4" transform="translate(99 85)">
+      <rect x="-23" y="-18" width="46" height="35" rx="5"/>
+      <path d="M-13 -7l7 7-7 7M0 7h11"/>
+    </g>
+    <g stroke="#66daf4" transform="translate(347 85)">
+      <path d="M0 -22l19 8v13q0 14-19 23Q-19 13-19-1v-13Z"/>
+      <path d="M-8 0l6 6L9 -6"/>
+    </g>
+    <g stroke="#50e0b8" transform="translate(772 85)">
+      <rect x="-17" y="-17" width="34" height="34" rx="4"/>
+      <path d="M-8 -8h16v16H-8zM-9 -22v5M0 -22v5M9 -22v5M-9 17v5M0 17v5M9 17v5M-22 -9h5M-22 0h5M-22 9h5M17 -9h5M17 0h5M17 9h5"/>
+    </g>
+    <path d="M147 85h152m-6 -6 6 6-6 6M153 79l-6 6 6 6" stroke="#7694b1" stroke-width="1.8"/>
+    <path d="M428 85h234m-8 -7 8 7-8 7M436 78l-8 7 8 7" stroke="url(#wire)"/>
+    <circle cx="545" cy="85" r="24" fill="#0e2533" stroke="#3edbc6" stroke-width="1.5"/>
+    <path d="M536 83h18v13h-18zM539 83v-5a6 6 0 0 1 12 0v5" stroke="#64f1d2" stroke-width="2.2"/>
+  </g>
+  <text class="link" x="223" y="73">Local HTTP</text>
+  <text class="node" x="99" y="136">Your app</text>
+  <text class="node" x="347" y="136">teeup proxy</text>
+  <text x="545" y="136" fill="#64f1d2" font-size="19" font-weight="600">Encrypted</text>
+  <text class="node" x="772" y="136">Verified enclave</text>
+</svg>
